@@ -24,8 +24,8 @@ use crate::page::{self, Load, confirm, message, page, scroll, short_path};
 const LIST_WIDTH: f32 = 280.0;
 const DATA_WIDTH: f32 = 260.0;
 const PASSWORD_WIDTH: f32 = 220.0;
-/// How a plan about to be replaced is drawn.
-const UPDATING_OPACITY: f32 = 0.5;
+/// How what is about to be replaced, or can't be used now, is drawn.
+const BUSY_OPACITY: f32 = 0.5;
 
 /// What can happen to the data in the app, in the order the choices are shown.
 const DATA: [(Data, &str); 3] = [
@@ -75,7 +75,8 @@ pub(crate) struct Uninstall {
   result: Option<Result<SharedString, SharedString>>,
   /// Stops the plan being made when another app is picked.
   cancel: Cancel,
-  listing: Option<Task<()>>,
+  /// The scan for apps going on. A list from an earlier one stays on screen meanwhile.
+  scan: Option<Task<()>>,
   planning: Option<Task<()>>,
 }
 
@@ -97,7 +98,7 @@ impl Uninstall {
       .placeholder("Search apps")
     });
     cx.observe(&search, |_, _, cx| cx.notify()).detach();
-    Self {
+    let mut this = Self {
       mole,
       search,
       apps: Load::Idle,
@@ -109,19 +110,21 @@ impl Uninstall {
       removal: None,
       result: None,
       cancel: Cancel::default(),
-      listing: None,
+      scan: None,
       planning: None,
-    }
+    };
+    this.scan(cx);
+    this
   }
 
-  fn list(&mut self, cx: &mut Context<Self>) {
-    if self.apps.is_loading() || self.removal.is_some() {
+  /// Reads the installed apps: once when nir starts, and again when asked to.
+  fn scan(&mut self, cx: &mut Context<Self>) {
+    if self.scan.is_some() || self.removal.is_some() {
       return;
     }
-    self.apps = Load::Loading;
-    self.picked = None;
-    self.asking = false;
-    self.result = None;
+    if self.apps.ready().is_none() {
+      self.apps = Load::Loading;
+    }
     let mole = self.mole.clone();
     let apps = cx.background_executor().spawn(async move {
       uninstall::list(&mole).map(|mut apps| {
@@ -129,11 +132,22 @@ impl Uninstall {
         apps
       })
     });
-    self.listing = Some(cx.spawn(async move |this, cx| {
+    self.scan = Some(cx.spawn(async move |this, cx| {
       let apps = apps.await;
       // The window may have closed meanwhile.
       let _ = this.update(cx, |this, cx| {
+        this.scan = None;
         this.apps = Load::from_result(apps);
+        let gone = this.removal.is_none()
+          && this.picked.as_ref().is_some_and(|picked| {
+            let apps = this.apps.ready();
+            !apps.is_some_and(|apps| apps.iter().any(|app| app.path == picked.path))
+          });
+        if gone {
+          this.cancel.cancel();
+          this.picked = None;
+          this.asking = false;
+        }
         cx.notify();
       });
     }));
@@ -329,6 +343,10 @@ impl Uninstall {
         if let Load::Ready(apps) = &mut self.apps {
           apps.retain(|other| other.path != app.path);
         }
+        // A scan that began before the app went would bring it back.
+        if self.scan.take().is_some() {
+          self.scan(cx);
+        }
       }
       Err(error) => {
         self.result = Some(Err(if stopped {
@@ -439,7 +457,7 @@ impl Uninstall {
       let button = Button::new("uninstall", "Uninstall…", ButtonVariant::Primary);
       // It keeps its place while the plan is updated, but does nothing.
       Some(if updating {
-        div().opacity(UPDATING_OPACITY).child(button)
+        div().opacity(BUSY_OPACITY).child(button)
       } else {
         div().child(button.on_click(cx.listener(|this, _, _, cx| {
           this.asking = true;
@@ -475,7 +493,7 @@ impl Uninstall {
       .map(|removal| Self::progress(removal, colors, window, cx));
     let plan = match (&self.plan, &self.last_plan) {
       (Load::Loading, Some(plan)) => Self::listing(plan, colors)
-        .opacity(UPDATING_OPACITY)
+        .opacity(BUSY_OPACITY)
         .into_any_element(),
       (Load::Idle | Load::Loading, _) => {
         message("Checking what this app leaves behind…", colors).into_any_element()
@@ -543,30 +561,25 @@ impl Uninstall {
 impl Render for Uninstall {
   fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
     let colors = Colors::active(cx);
-    let mut actions = Vec::new();
-    if !self.apps.is_loading() && self.removal.is_none() {
-      let listed = self.apps.ready().is_some();
-      actions.push(
-        Button::new(
-          "list",
-          if listed { "Refresh list" } else { "Show apps" },
-          if listed {
-            ButtonVariant::Secondary
-          } else {
-            ButtonVariant::Primary
-          },
-        )
-        .on_click(cx.listener(|this, _, _, cx| this.list(cx)))
+    let scanning = self.scan.is_some();
+    let rescan = Button::new("rescan", "Rescan", ButtonVariant::Secondary);
+    // It keeps its place while it can't be used.
+    let rescan = if scanning || self.removal.is_some() {
+      div().opacity(BUSY_OPACITY).child(rescan)
+    } else {
+      div().child(rescan.on_click(cx.listener(|this, _, _, cx| this.scan(cx))))
+    };
+    let actions = vec![
+      div()
+        .flex()
+        .items_center()
+        .gap_3()
+        .children((scanning && self.apps.ready().is_some()).then(|| note("Scanning…", colors)))
+        .child(rescan)
         .into_any_element(),
-      );
-    }
+    ];
     let content = match &self.apps {
-      Load::Idle => message(
-        "See your apps, and everything that would go with each one.",
-        colors,
-      )
-      .into_any_element(),
-      Load::Loading => message("Reading your apps…", colors).into_any_element(),
+      Load::Idle | Load::Loading => message("Reading your apps…", colors).into_any_element(),
       Load::Failed(problem) => banner(problem.clone(), colors).into_any_element(),
       Load::Ready(apps) => {
         let query = self.search.read(cx).text().trim().to_lowercase();
