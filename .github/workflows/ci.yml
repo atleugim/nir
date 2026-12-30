@@ -1,0 +1,63 @@
+name: ci
+
+# Everything reaches dev through a PR, so a change is checked once, on its PR.
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  # Says whether the PR touches anything but documentation. A file this doesn't know counts as code.
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      code: ${{ steps.files.outputs.code }}
+    steps:
+      # The PR merged into its base, and the base before it, which is what the diff needs.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - id: files
+        shell: bash
+        run: |
+          # Without renames, a source file moved into docs/ still shows as removed from crates/.
+          files="$(git diff --name-only --no-renames HEAD^1 HEAD)"
+          echo "$files"
+          docs='^([^/]+\.md|docs/.*|LICENSE|\.github/(ISSUE_TEMPLATE/.*|pull_request_template\.md))$'
+          if grep -qvE "$docs" <<< "$files"; then code=true; else code=false; fi
+          echo "code=$code" | tee -a "$GITHUB_OUTPUT"
+
+  # Both checks are required to merge, so they always run and report. For documentation alone they
+  # have nothing to do, and finish at once on a Linux runner. Skipping the job or the workflow
+  # instead would leave the PR waiting for them forever.
+  check:
+    needs: changes
+    # Also when `changes` fails: it says nothing then, and everything is checked.
+    if: ${{ !cancelled() }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ needs.changes.outputs.code == 'false' && 'ubuntu-latest' || matrix.os }}
+    env:
+      HAS_CODE: ${{ needs.changes.outputs.code }}
+    steps:
+      - if: env.HAS_CODE == 'false'
+        run: echo "Only documentation changed, so there is no code to check."
+      - if: env.HAS_CODE != 'false'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Installs the channel, components and targets pinned in rust-toolchain.toml.
+      - if: env.HAS_CODE != 'false'
+        run: rustup toolchain install
+      - if: env.HAS_CODE != 'false'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - if: env.HAS_CODE != 'false'
+        run: cargo fmt --all --check
+      - if: env.HAS_CODE != 'false'
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - if: env.HAS_CODE != 'false'
+        run: cargo test --workspace --locked

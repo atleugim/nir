@@ -97,6 +97,8 @@ mod tests {
     assert_eq!(apps[1].path, Path::new("/Applications/Notes Plus.app"));
   }
 
+  // Windows takes no path without a drive as absolute, so the fixture means nothing there.
+  #[cfg(unix)]
   #[test]
   fn a_plan_keeps_personal_data_apart() {
     let plan = parse_plan(
