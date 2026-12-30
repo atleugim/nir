@@ -6,6 +6,8 @@ pub mod command;
 pub mod locate;
 pub mod optimize;
 pub mod purge;
+#[cfg(unix)]
+mod terminal;
 pub mod text;
 pub mod uninstall;
 pub mod whitelist;
@@ -21,6 +23,8 @@ pub enum Error {
   Failed(String),
   /// `mo` ended well but its output lacks what marks a finished preview, so it can't be trusted.
   Unreadable(&'static str),
+  /// What `mo` is about to do is not what was shown, so it was told not to.
+  Changed,
 }
 
 impl fmt::Display for Error {
@@ -29,6 +33,10 @@ impl fmt::Display for Error {
       Self::Io(message) => write!(f, "Couldn't run mo: {message}"),
       Self::Failed(message) if message.is_empty() => write!(f, "mo ended with an error."),
       Self::Failed(message) => write!(f, "mo ended with an error: {message}"),
+      Self::Changed => write!(
+        f,
+        "Something changed since the preview, so nothing was removed. Check it again."
+      ),
       Self::Unreadable(what) => write!(
         f,
         "Couldn't read mo's answer ({what}). Nothing will be removed from this preview."

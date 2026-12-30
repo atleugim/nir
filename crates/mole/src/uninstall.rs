@@ -1,12 +1,17 @@
 //! The installed apps, and what removing one would take with it.
 
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::time::Duration;
 
 use serde::Deserialize;
 
 use crate::Error;
 use crate::command::{Cancel, Mole};
 use crate::purge::from_home;
+#[cfg(unix)]
+use crate::terminal::{Heard, Terminal};
+use crate::text::parse_size;
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct App {
@@ -18,15 +23,44 @@ pub struct App {
   pub source: String,
 }
 
-/// What Mole would remove, and what it would leave.
+/// What Mole would remove, and what it would leave. Two are equal only when both would do the same.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Plan {
   /// The app and what only it uses.
   pub files: Vec<PathBuf>,
   /// The person's data in the app, which goes too.
   pub data: Vec<PathBuf>,
+  /// What goes from the system's own folders.
+  pub system: Vec<PathBuf>,
   /// Data Mole found and keeps.
   pub kept: Vec<PathBuf>,
+  /// What Mole found in the system's folders and never removes.
+  pub kept_system: Vec<PathBuf>,
+  /// What Mole warns about, such as leftovers it could not check.
+  pub warnings: Vec<String>,
+  /// Whether the app is open. Mole closes it before removing it.
+  pub open: bool,
+}
+
+/// What happens to the person's data in an app that goes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Data {
+  /// Goes when it is kept under the app's own identifier. Data another app may share stays.
+  #[default]
+  Own,
+  Keep,
+  /// Goes, all that Mole found.
+  All,
+}
+
+impl Data {
+  fn flag(self) -> Option<&'static str> {
+    match self {
+      Self::Own => None,
+      Self::Keep => Some("--keep-data"),
+      Self::All => Some("--with-data"),
+    }
+  }
 }
 
 pub fn list(mole: &Mole) -> Result<Vec<App>, Error> {
@@ -34,54 +68,289 @@ pub fn list(mole: &Mole) -> Result<Vec<App>, Error> {
   serde_json::from_str(&output).map_err(|_| Error::Unreadable("the list of apps"))
 }
 
-/// Asks what removing `app` would do. The app goes by its path: two may share a name.
-pub fn plan(mole: &Mole, app: &App, home: &Path, cancel: &Cancel) -> Result<Plan, Error> {
-  let path = app
-    .path
-    .to_str()
-    .ok_or(Error::Unreadable("the app's path"))?;
-  let output = mole.run_with(&["uninstall", "--dry-run", path], cancel, |_| {})?;
-  if !output.contains("Dry run complete") {
-    return Err(Error::Unreadable("the plan did not finish"));
-  }
-  let plan = parse_plan(&output, home);
-  if !plan.files.contains(&app.path) {
-    return Err(Error::Unreadable("the plan leaves out the app picked"));
+/// An app to remove, and how.
+#[derive(Debug, Clone, Copy)]
+pub struct Target<'a> {
+  pub app: &'a App,
+  pub data: Data,
+  /// The person's home folder, which Mole writes as `~`.
+  pub home: &'a Path,
+}
+
+/// The end of the question Mole asks under a plan. Nothing is removed before its answer.
+const QUESTION: &str = "Enter confirm, ESC cancel:";
+
+/// What `sudo` asks with, to tell its question from anything else on the screen.
+#[cfg(unix)]
+const PASSWORD: &str = "nir-password:";
+
+/// Asks what removing the app would do. The app goes by its path: two may share a name.
+#[cfg(unix)]
+pub fn plan(mole: &Mole, target: Target, cancel: &Cancel) -> Result<Plan, Error> {
+  let (mut terminal, plan) = ask(mole, target, true, cancel)?;
+  answer(&mut terminal, b"q")?;
+  while terminal.read(SOON) != Heard::End {}
+  terminal.finish()?;
+  if cancel.is_cancelled() {
+    return Err(Error::Failed("stopped".into()));
   }
   Ok(plan)
 }
 
-/// The plan in `output`, which a preview and a real run write alike.
-pub fn parse_plan(output: &str, home: &Path) -> Plan {
+/// Moves the app and what goes with it to the Trash, as long as Mole's plan is still `shown`.
+///
+/// `password` is called when an administrator has to allow it, with whether the last one was
+/// wrong; without an answer the run stops. `on_step` gets what Mole is doing. Returns what Mole
+/// has to say about the result.
+#[cfg(unix)]
+pub fn remove(
+  mole: &Mole,
+  target: Target,
+  shown: &Plan,
+  cancel: &Cancel,
+  mut password: impl FnMut(bool) -> Option<String>,
+  mut on_step: impl FnMut(&str),
+) -> Result<Vec<String>, Error> {
+  let (mut terminal, plan) = ask(mole, target, false, cancel)?;
+  if plan != *shown {
+    answer(&mut terminal, b"q")?;
+    while terminal.read(SOON) != Heard::End {}
+    terminal.finish()?;
+    return Err(Error::Changed);
+  }
+  let start = terminal.mark();
+  answer(&mut terminal, b"\r")?;
+  let mut asked_at = start;
+  let mut asked = false;
+  loop {
+    let text = terminal.since(asked_at);
+    let line = text.lines().last().unwrap_or_default().trim();
+    if line == PASSWORD || line == "Password:" {
+      asked_at = terminal.mark();
+      match password(asked) {
+        // `sudo` turns the echo off before it asks, so this never comes back as output.
+        Some(password) => terminal.send(format!("{password}\n").as_bytes())?,
+        None => cancel.cancel(),
+      }
+      asked = true;
+    } else if let Some(step) = line.strip_suffix("...") {
+      on_step(step.trim_start_matches(|char: char| !char.is_alphanumeric()));
+    }
+    if terminal.read(SOON) == Heard::End {
+      break;
+    }
+  }
+  let output = terminal.since(start);
+  let ended_well = terminal.finish()?;
+  if cancel.is_cancelled() {
+    return Err(Error::Failed("stopped".into()));
+  }
+  result(&output, ended_well)
+}
+
+/// Starts removing the app and reads up to Mole's question, with the plan above it.
+#[cfg(unix)]
+fn ask(
+  mole: &Mole,
+  target: Target,
+  dry_run: bool,
+  cancel: &Cancel,
+) -> Result<(Terminal, Plan), Error> {
+  let Target { app, data, home } = target;
+  let path = app
+    .path
+    .to_str()
+    .filter(|_| app.path.is_absolute())
+    .ok_or(Error::Unreadable("the app's path"))?;
+  let mut args = vec!["uninstall"];
+  args.extend(dry_run.then_some("--dry-run"));
+  args.extend(data.flag());
+  args.push(path);
+  // Set here, so that a value in nir's own environment can't turn the Trash off.
+  let env = [("SUDO_PROMPT", PASSWORD), ("MOLE_DELETE_MODE", "trash")];
+  let mut terminal = Terminal::open(mole, &args, &env, cancel)?;
+  let output = loop {
+    let end = terminal.read(SOON) == Heard::End;
+    let output = terminal.since(0);
+    if output.trim_end().ends_with(QUESTION) {
+      break output;
+    }
+    if end {
+      terminal.finish()?;
+      return Err(if cancel.is_cancelled() {
+        Error::Failed("stopped".into())
+      } else {
+        Error::Failed(last_line(&output))
+      });
+    }
+  };
+  let plan = parse_plan(&output, home).and_then(|plan| {
+    if plan.files.contains(&app.path) {
+      Ok(plan)
+    } else {
+      Err(Error::Unreadable("the plan leaves out the app picked"))
+    }
+  });
+  match plan {
+    Ok(plan) => Ok((terminal, plan)),
+    Err(error) => {
+      answer(&mut terminal, b"q")?;
+      while terminal.read(SOON) != Heard::End {}
+      terminal.finish()?;
+      Err(error)
+    }
+  }
+}
+
+/// Answers Mole's question. Mole throws away what was typed before it reads, so a key that gets no
+/// reaction is sent again.
+#[cfg(unix)]
+fn answer(terminal: &mut Terminal, key: &[u8]) -> Result<(), Error> {
+  for _ in 0..5 {
+    std::thread::sleep(Duration::from_millis(300));
+    terminal.send(key)?;
+    if terminal.read(Duration::from_secs(3)) != Heard::Nothing {
+      return Ok(());
+    }
+  }
+  Err(Error::Unreadable("it did not take the answer"))
+}
+
+/// How long to wait for output before looking around.
+#[cfg(unix)]
+const SOON: Duration = Duration::from_millis(500);
+
+#[cfg(not(unix))]
+pub fn plan(_: &Mole, _: Target, _: &Cancel) -> Result<Plan, Error> {
+  Err(Error::Failed("not available on this system yet".into()))
+}
+
+#[cfg(not(unix))]
+pub fn remove(
+  _: &Mole,
+  _: Target,
+  _: &Plan,
+  _: &Cancel,
+  _: impl FnMut(bool) -> Option<String>,
+  _: impl FnMut(&str),
+) -> Result<Vec<String>, Error> {
+  Err(Error::Failed("not available on this system yet".into()))
+}
+
+/// What Mole said about a finished run, or why it failed.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn result(output: &str, ended_well: bool) -> Result<Vec<String>, Error> {
+  let summary = |title| output.rsplit_once(title).map(|(_, summary)| summary);
+  let lines = |summary: &str| -> Vec<String> {
+    summary
+      .lines()
+      .map(|line| line.trim_start_matches(|char: char| !char.is_alphanumeric()))
+      .map(|line| line.trim_end().to_owned())
+      .filter(|line| !line.is_empty())
+      .collect()
+  };
+  if let Some(summary) = summary("Uninstall incomplete") {
+    return Err(Error::Failed(lines(summary).join(". ")));
+  }
+  match summary("Uninstall complete") {
+    Some(summary) if ended_well => {
+      let lines = lines(summary);
+      if lines.iter().any(|line| line.starts_with("Removed 1 app")) {
+        Ok(
+          lines
+            .into_iter()
+            .filter(|line| !line.starts_with("Removed 1 app"))
+            .collect(),
+        )
+      } else {
+        Err(Error::Failed(lines.join(". ")))
+      }
+    }
+    _ => Err(Error::Failed(last_line(output))),
+  }
+}
+
+/// The last line that says something.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn last_line(output: &str) -> String {
+  output
+    .lines()
+    .rev()
+    .map(str::trim)
+    .find(|line| line.contains(char::is_alphanumeric))
+    .unwrap_or_default()
+    .to_owned()
+}
+
+/// The plan in `output`, up to Mole's question. Fails on a line it doesn't know: what is not
+/// understood can't be shown, and what is not shown must not be removed.
+pub fn parse_plan(output: &str, home: &Path) -> Result<Plan, Error> {
   enum Part {
     Files,
     Data,
     Kept,
   }
+  const UNKNOWN: Error = Error::Unreadable("a line of the plan");
+  let (_, body) = output
+    .rsplit_once("Files to be removed")
+    .ok_or(Error::Unreadable("the plan"))?;
   let mut plan = Plan::default();
-  let mut part = None;
-  for line in output.lines().map(str::trim) {
-    if line.starts_with("Files to be removed") {
-      part = Some(Part::Files);
-    } else if line.starts_with("Personal data to remove") {
-      part = Some(Part::Data);
-    } else if line.starts_with("Personal data kept") {
-      part = Some(Part::Kept);
-    } else if let Some((_, rest)) = line.split_once(' ') {
-      let rest = rest.trim();
-      let path = rest.rsplit_once(" · ").map_or(rest, |(path, _)| path);
-      let Some(path) = from_home(path, home) else {
-        continue;
-      };
-      match part {
-        Some(Part::Files) => plan.files.push(path),
-        Some(Part::Data) => plan.data.push(path),
-        Some(Part::Kept) => plan.kept.push(path),
-        None => {}
+  let mut part = Part::Files;
+  let mut asked = false;
+  for raw in body.lines().skip(1) {
+    let line = raw.trim();
+    if line.is_empty() {
+      continue;
+    }
+    if line.starts_with("Personal data to remove") {
+      part = Part::Data;
+      continue;
+    }
+    if line.starts_with("Personal data kept") {
+      part = Part::Kept;
+      continue;
+    }
+    if line.ends_with(QUESTION) {
+      if !line.contains("Remove 1 app") {
+        return Err(UNKNOWN);
       }
+      plan.open = line.contains("[Running]");
+      asked = true;
+      break;
+    }
+    let (mark, rest) = line.split_once(' ').ok_or(UNKNOWN)?;
+    let rest = rest.trim();
+    let path = |text: &str| {
+      let path = match text.rsplit_once(" · ") {
+        Some((path, size)) if parse_size(size).is_some() => path,
+        _ => text,
+      };
+      from_home(path.trim(), home).ok_or(UNKNOWN)
+    };
+    match (mark, &part) {
+      // The app's name over its files. A warning has the same mark, but is indented.
+      ("◎", Part::Files) if !raw.starts_with(' ') => {}
+      ("✓", Part::Files) => plan.files.push(path(rest)?),
+      ("✓", Part::Data) => plan.data.push(path(rest)?),
+      ("⊙", Part::Kept) => plan.kept.push(path(rest)?),
+      ("◎", Part::Files) => {
+        if let Some(rest) = rest.strip_prefix("System: ") {
+          plan.system.push(path(rest)?);
+        } else if let Some(rest) = rest.strip_prefix("Review only: ") {
+          plan.kept_system.push(path(rest)?);
+        } else if from_home(rest, home).is_some() {
+          return Err(UNKNOWN);
+        } else {
+          plan.warnings.push(rest.to_owned());
+        }
+      }
+      _ => return Err(UNKNOWN),
     }
   }
-  plan
+  if !asked {
+    return Err(Error::Unreadable("the plan did not finish"));
+  }
+  Ok(plan)
 }
 
 #[cfg(test)]
@@ -97,12 +366,12 @@ mod tests {
     assert_eq!(apps[1].path, Path::new("/Applications/Notes Plus.app"));
   }
 
+  const HOME: &str = "/Users/me";
+  const PLAN: &str = include_str!("../fixtures/macos-1.78.0/uninstall-plan.txt");
+
   #[test]
-  fn a_plan_keeps_personal_data_apart() {
-    let plan = parse_plan(
-      include_str!("../fixtures/macos-1.78.0/uninstall-plan.txt"),
-      Path::new("/Users/me"),
-    );
+  fn a_plan_tells_what_goes_from_what_stays() {
+    let plan = parse_plan(PLAN, Path::new(HOME)).expect("the fixture is Mole's plan");
     assert_eq!(plan.files, [Path::new("/Applications/Notes Plus.app")]);
     assert_eq!(
       plan.data,
@@ -111,6 +380,201 @@ mod tests {
         Path::new("/Users/me/Library/Application Scripts/com.example.notes"),
       ]
     );
-    assert_eq!(plan.kept, [Path::new("/Users/me/Documents/Notes Plus")]);
+    assert_eq!(
+      plan.system,
+      [Path::new("/Library/LaunchDaemons/com.example.notes.plist")]
+    );
+    assert_eq!(plan.kept, [Path::new("/Users/me/Documents/Notes · Plus")]);
+    assert_eq!(
+      plan.kept_system,
+      [Path::new("/Library/Application Support/Notes")]
+    );
+    assert_eq!(plan.warnings, ["Leftovers kept (scan timed out)"]);
+    assert!(plan.open);
+  }
+
+  #[test]
+  fn a_plan_with_anything_unknown_is_refused() {
+    let home = Path::new(HOME);
+    for (from, to) in [
+      ("✓ /Applications", "✓ Applications"),
+      ("◎ System: /Library", "◎ /Library"),
+      ("Remove 1 app", "Remove 2 apps"),
+      ("Enter confirm", "Enter"),
+      ("\nPersonal data kept", "\nstray\nPersonal data kept"),
+    ] {
+      assert!(PLAN.contains(from), "{from}");
+      assert!(parse_plan(&PLAN.replace(from, to), home).is_err(), "{from}");
+    }
+  }
+
+  #[test]
+  fn a_result_is_good_only_when_mole_says_the_app_went() {
+    let done = "====\nUninstall complete\nRemoved 1 app · 5MB: Notes\n☞ Kept 1 path\n====\n";
+    assert_eq!(result(done, true), Ok(vec!["Kept 1 path".to_owned()]));
+    assert!(result(done, false).is_err());
+    assert!(
+      result(
+        "Uninstall complete\nNo applications were uninstalled.\n",
+        true
+      )
+      .is_err()
+    );
+    assert_eq!(
+      result(
+        "Uninstall incomplete\n☰ Failed: Notes is still running\n===\n",
+        false
+      ),
+      Err(Error::Failed("Failed: Notes is still running".into()))
+    );
+    assert_eq!(
+      result("✗ Admin access denied\n\n", false),
+      Err(Error::Failed("✗ Admin access denied".into()))
+    );
+  }
+
+  /// A stand-in for `mo` that shows a plan, waits for a key and asks for a password.
+  #[cfg(unix)]
+  mod with_a_terminal {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    struct Fake {
+      dir: PathBuf,
+      mole: Mole,
+      app: App,
+    }
+
+    impl Fake {
+      fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("nir-uninstall-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a folder for the test");
+        let program = dir.join("mo");
+        let script = r#"#!/bin/bash
+dir="$(dirname "$0")"
+echo "$MOLE_DELETE_MODE $*" >> "$dir/calls"
+[ -t 0 ] || exit 9
+printf '\n\033[1mFiles to be removed:\033[0m\n◎ Fake · 1KB\n  ✓ /Applications/Fake.app · 1KB\n'
+[ -f "$dir/extra" ] && printf '  ✓ /Applications/Extra\n'
+printf '\n➤ Remove 1 app, 1KB  \033[32mEnter\033[0m confirm, ESC cancel: '
+IFS= read -r -s -n1 key || exit 3
+echo
+[ -z "$key" ] || exit 0
+[ "$1" = uninstall ] && [ "$2" = --dry-run ] && exit 4
+tries=0
+while :; do
+  stty -echo; printf '%s' "$SUDO_PROMPT"; IFS= read -r given; stty echo; echo
+  [ "$given" = right ] && break
+  tries=$((tries + 1)); [ $tries -lt 3 ] || { echo "Admin access denied"; exit 1; }
+  echo "Sorry, try again."
+done
+printf '⠖ Uninstalling Fake...\r'
+touch "$dir/removed"
+printf '\n====\nUninstall complete\nRemoved 1 app · 1KB: Fake\n====\n'
+"#;
+        std::fs::write(&program, script).expect("the stand-in is written");
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
+          .expect("the stand-in can run");
+        Self {
+          mole: Mole::new(program),
+          app: App {
+            name: "Fake".into(),
+            path: "/Applications/Fake.app".into(),
+            size: "1KB".into(),
+            source: "App".into(),
+          },
+          dir,
+        }
+      }
+
+      fn target(&self, data: Data) -> Target<'_> {
+        Target {
+          app: &self.app,
+          data,
+          home: Path::new(HOME),
+        }
+      }
+
+      fn plan(&self) -> Plan {
+        plan(&self.mole, self.target(Data::Own), &Cancel::default()).expect("a plan")
+      }
+
+      fn remove(
+        &self,
+        shown: &Plan,
+        password: impl FnMut(bool) -> Option<String>,
+      ) -> Result<Vec<String>, Error> {
+        remove(
+          &self.mole,
+          self.target(Data::Keep),
+          shown,
+          &Cancel::default(),
+          password,
+          |step| assert_eq!(step, "Uninstalling Fake"),
+        )
+      }
+
+      fn removed(&self) -> bool {
+        self.dir.join("removed").exists()
+      }
+    }
+
+    impl Drop for Fake {
+      fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+      }
+    }
+
+    #[test]
+    fn a_plan_removes_nothing() {
+      let fake = Fake::new("plan");
+      assert_eq!(fake.plan().files, [Path::new("/Applications/Fake.app")]);
+      assert!(!fake.removed());
+    }
+
+    #[test]
+    fn a_plan_still_the_same_is_carried_out() {
+      let fake = Fake::new("same");
+      let mut asked = Vec::new();
+      let result = fake.remove(&fake.plan(), |again| {
+        asked.push(again);
+        Some(if again { "right" } else { "wrong" }.into())
+      });
+      assert_eq!(result, Ok(Vec::new()));
+      assert_eq!(asked, [false, true]);
+      assert!(fake.removed());
+      let calls = std::fs::read_to_string(fake.dir.join("calls")).expect("the calls");
+      assert_eq!(
+        calls,
+        "trash uninstall --dry-run /Applications/Fake.app\n\
+         trash uninstall --keep-data /Applications/Fake.app\n"
+      );
+    }
+
+    #[test]
+    fn a_plan_that_changed_removes_nothing() {
+      let fake = Fake::new("changed");
+      let shown = fake.plan();
+      std::fs::write(fake.dir.join("extra"), "").expect("the plan changes");
+      let result = fake.remove(&shown, |_| panic!("it went on"));
+      assert_eq!(result, Err(Error::Changed));
+      assert!(!fake.removed());
+    }
+
+    #[test]
+    fn no_password_removes_nothing() {
+      let fake = Fake::new("no-password");
+      let result = fake.remove(&fake.plan(), |_| None);
+      assert_eq!(result, Err(Error::Failed("stopped".into())));
+      assert!(!fake.removed());
+    }
+
+    #[test]
+    fn a_wrong_password_removes_nothing() {
+      let fake = Fake::new("wrong-password");
+      let result = fake.remove(&fake.plan(), |_| Some("wrong".into()));
+      assert_eq!(result, Err(Error::Failed("Admin access denied".into())));
+      assert!(!fake.removed());
+    }
   }
 }

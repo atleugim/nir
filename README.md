@@ -8,7 +8,7 @@ nir is in early development and only runs on macOS for now. Windows is planned.
 
 - **Clean:** preview and remove caches, logs and leftovers.
 - **Optimize:** preview and run system maintenance tasks.
-- **Uninstall:** see what an app leaves behind. Removing it from nir is not ready yet.
+- **Uninstall:** see what an app leaves behind, and move it all to the Trash.
 - **Projects:** move dependencies and build output to the Trash.
 
 Nothing is removed without a preview and a confirmation. Clean removes files permanently, and can

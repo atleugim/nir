@@ -1,26 +1,74 @@
 //! Uninstalling: the installed apps, and what goes with the one picked.
 
-use gpui::{Context, Entity, IntoElement, Render, Task, Window, div, prelude::*, px};
+use std::path::PathBuf;
+use std::sync::mpsc;
+
+use gpui::{
+  AnyElement, Context, Entity, IntoElement, Render, SharedString, Subscription, Task, Window, div,
+  prelude::*, px,
+};
 use mole::command::{Cancel, Mole};
-use mole::uninstall::{self, App, Plan};
+use mole::uninstall::{self, App, Data, Plan, Target};
 use ui::button::{Button, ButtonVariant};
 use ui::card::banner;
 use ui::colors::Colors;
 use ui::row::{RowSize, list_row};
-use ui::text::{group_label, heading, note};
-use ui::text_field::{TextField, TextFieldColors, field_frame};
+use ui::select::{Select, SelectOption};
+use ui::text::{group_label, heading, note, warning};
+use ui::text_field::{FieldEvent, TextField, TextFieldColors, field_frame};
 use ui::tokens::ControlSize;
 
-use crate::page::{self, Load, message, page, scroll, short_path};
+use crate::job;
+use crate::page::{self, Load, confirm, message, page, scroll, short_path};
 
 const LIST_WIDTH: f32 = 280.0;
+const DATA_WIDTH: f32 = 260.0;
+const PASSWORD_WIDTH: f32 = 220.0;
+
+/// What can happen to the data in the app, in the order the choices are shown.
+const DATA: [(Data, &str); 3] = [
+  (Data::Own, "Remove data only this app uses"),
+  (Data::Keep, "Keep all data"),
+  (Data::All, "Remove all data"),
+];
+
+/// What a removal tells the screen while it runs.
+enum Event {
+  Step(String),
+  /// It needs the administrator password. Dropping the sender stops the removal.
+  Password {
+    again: bool,
+    reply: mpsc::Sender<String>,
+  },
+}
+
+/// The question for the administrator password.
+struct Password {
+  field: Entity<TextField>,
+  again: bool,
+  reply: mpsc::Sender<String>,
+  _events: Subscription,
+}
+
+/// The removal going on.
+struct Removal {
+  cancel: Cancel,
+  step: SharedString,
+  password: Option<Password>,
+  _task: Task<()>,
+}
 
 pub(crate) struct Uninstall {
   mole: Mole,
   search: Entity<TextField>,
   apps: Load<Vec<App>>,
   picked: Option<App>,
+  data: Data,
   plan: Load<Plan>,
+  asking: bool,
+  removal: Option<Removal>,
+  /// How the last removal ended.
+  result: Option<Result<SharedString, SharedString>>,
   /// Stops the plan being made when another app is picked.
   cancel: Cancel,
   listing: Option<Task<()>>,
@@ -49,7 +97,11 @@ impl Uninstall {
       search,
       apps: Load::Idle,
       picked: None,
+      data: Data::default(),
       plan: Load::Idle,
+      asking: false,
+      removal: None,
+      result: None,
       cancel: Cancel::default(),
       listing: None,
       planning: None,
@@ -57,11 +109,13 @@ impl Uninstall {
   }
 
   fn list(&mut self, cx: &mut Context<Self>) {
-    if self.apps.is_loading() {
+    if self.apps.is_loading() || self.removal.is_some() {
       return;
     }
     self.apps = Load::Loading;
     self.picked = None;
+    self.asking = false;
+    self.result = None;
     let mole = self.mole.clone();
     let apps = cx.background_executor().spawn(async move {
       uninstall::list(&mole).map(|mut apps| {
@@ -81,14 +135,40 @@ impl Uninstall {
   }
 
   fn pick(&mut self, app: App, cx: &mut Context<Self>) {
+    if self.removal.is_some() {
+      return;
+    }
+    self.data = Data::default();
+    self.result = None;
+    self.picked = Some(app);
+    self.look(cx);
+  }
+
+  fn choose_data(&mut self, data: Data, cx: &mut Context<Self>) {
+    if self.removal.is_none() && self.data != data {
+      self.data = data;
+      self.look(cx);
+    }
+  }
+
+  /// Asks what removing the app picked would do.
+  fn look(&mut self, cx: &mut Context<Self>) {
+    let Some(app) = self.picked.clone() else {
+      return;
+    };
     self.cancel.cancel();
     self.cancel = Cancel::default();
+    self.asking = false;
     self.plan = Load::Loading;
-    self.picked = Some(app.clone());
-    let (mole, cancel) = (self.mole.clone(), self.cancel.clone());
-    let plan = cx
-      .background_executor()
-      .spawn(async move { uninstall::plan(&mole, &app, &page::home(), &cancel) });
+    let (mole, cancel, data) = (self.mole.clone(), self.cancel.clone(), self.data);
+    let plan = cx.background_executor().spawn(async move {
+      let target = Target {
+        app: &app,
+        data,
+        home: &page::home(),
+      };
+      uninstall::plan(&mole, target, &cancel)
+    });
     self.planning = Some(cx.spawn(async move |this, cx| {
       let plan = plan.await;
       let _ = this.update(cx, |this, cx| {
@@ -99,12 +179,313 @@ impl Uninstall {
     cx.notify();
   }
 
-  fn details(&self, colors: Colors) -> gpui::AnyElement {
+  /// Removes the app picked, as the plan on screen says.
+  fn remove(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    let (Some(app), Some(plan)) = (self.picked.clone(), self.plan.ready().cloned()) else {
+      return;
+    };
+    if !self.asking || self.removal.is_some() {
+      return;
+    }
+    let Some(cancel) = job::begin(cx) else {
+      return;
+    };
+    self.asking = false;
+    self.result = None;
+    let (events, incoming) = async_channel::unbounded();
+    let run = {
+      let (mole, app, data, cancel) = (self.mole.clone(), app.clone(), self.data, cancel.clone());
+      cx.background_executor().spawn(async move {
+        let mut last = String::new();
+        uninstall::remove(
+          &mole,
+          Target {
+            app: &app,
+            data,
+            home: &page::home(),
+          },
+          &plan,
+          &cancel,
+          |again| {
+            let (reply, answer) = mpsc::channel();
+            events.try_send(Event::Password { again, reply }).ok()?;
+            answer.recv().ok()
+          },
+          |step| {
+            if step != last {
+              last = step.to_owned();
+              // Nobody listens once the screen is gone; the removal still has to end well.
+              let _ = events.try_send(Event::Step(last.clone()));
+            }
+          },
+        )
+      })
+    };
+    let task = cx.spawn_in(window, async move |this, cx| {
+      while let Ok(event) = incoming.recv().await {
+        let _ = this.update_in(cx, |this, window, cx| this.hear(event, window, cx));
+      }
+      let result = run.await;
+      let _ = this.update(cx, |this, cx| this.finish(app, result, cx));
+    });
+    self.removal = Some(Removal {
+      cancel,
+      step: "Checking the app again".into(),
+      password: None,
+      _task: task,
+    });
+    cx.notify();
+  }
+
+  fn hear(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
+    let Some(removal) = &mut self.removal else {
+      return;
+    };
+    match event {
+      Event::Step(step) => removal.step = step.into(),
+      Event::Password { again, reply } => {
+        let colors = Colors::active(cx);
+        let family = window.text_style().font_family;
+        let field = cx.new(|cx| {
+          TextField::new(
+            "",
+            family,
+            TextFieldColors {
+              text: colors.text,
+              selection: colors.selection,
+              cursor: colors.text,
+            },
+            cx,
+          )
+          .hidden()
+        });
+        field.update(cx, |field, cx| field.focus(window, cx));
+        let events = cx.subscribe(&field, |this, _, event, cx| match event {
+          FieldEvent::Submit(_) => this.send_password(cx),
+          FieldEvent::Cancel => this.stop(cx),
+        });
+        removal.password = Some(Password {
+          field,
+          again,
+          reply,
+          _events: events,
+        });
+      }
+    }
+    cx.notify();
+  }
+
+  fn send_password(&mut self, cx: &mut Context<Self>) {
+    let Some(removal) = &mut self.removal else {
+      return;
+    };
+    if let Some(password) = removal.password.take() {
+      let text = password.field.read(cx).text().to_owned();
+      if text.is_empty() {
+        removal.password = Some(password);
+        return;
+      }
+      // The removal may have ended meanwhile, and then says why by itself.
+      let _ = password.reply.send(text);
+      removal.step = "Checking the password".into();
+    }
+    cx.notify();
+  }
+
+  fn stop(&mut self, cx: &mut Context<Self>) {
+    if let Some(removal) = &mut self.removal {
+      removal.cancel.cancel();
+      removal.password = None;
+      removal.step = "Stopping".into();
+      cx.notify();
+    }
+  }
+
+  fn finish(&mut self, app: App, result: Result<Vec<String>, mole::Error>, cx: &mut Context<Self>) {
+    let stopped = self
+      .removal
+      .take()
+      .is_some_and(|removal| removal.cancel.is_cancelled());
+    job::finish(cx);
+    match result {
+      Ok(notes) => {
+        let mut text = format!("{} is in the Trash. Empty it to free the space.", app.name);
+        for line in notes {
+          text.push_str(&format!("\n{line}"));
+        }
+        self.result = Some(Ok(text.into()));
+        self.picked = None;
+        self.plan = Load::Idle;
+        if let Load::Ready(apps) = &mut self.apps {
+          apps.retain(|other| other.path != app.path);
+        }
+      }
+      Err(error) => {
+        self.result = Some(Err(if stopped {
+          "Stopped. If the removal had started, some files may already be in the Trash.".into()
+        } else {
+          error.to_string().into()
+        }));
+        // What is on screen may no longer be true.
+        self.look(cx);
+      }
+    }
+    cx.notify();
+  }
+
+  /// What is shown while a removal runs.
+  fn progress(
+    removal: &Removal,
+    colors: Colors,
+    window: &Window,
+    cx: &mut Context<Self>,
+  ) -> AnyElement {
+    let Some(password) = &removal.password else {
+      return note(format!("{}…", removal.step), colors).into_any_element();
+    };
+    let focused = password.field.read(cx).is_focused(window);
+    div()
+      .flex_none()
+      .flex()
+      .flex_col()
+      .gap_2()
+      .child(if password.again {
+        warning("That password didn't work. Try again.", colors)
+      } else {
+        note(
+          "Removing this app needs your administrator password. nir doesn't save it.",
+          colors,
+        )
+      })
+      .child(
+        div()
+          .flex()
+          .gap_2()
+          .child(
+            field_frame("password", ControlSize::Base, focused, colors)
+              .w(px(PASSWORD_WIDTH))
+              .child(password.field.clone()),
+          )
+          .child(
+            Button::new("send-password", "Continue", ButtonVariant::Primary)
+              .on_click(cx.listener(|this, _, _, cx| this.send_password(cx))),
+          ),
+      )
+      .into_any_element()
+  }
+
+  fn details(&self, colors: Colors, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    let result = self.result.as_ref().map(|result| match result {
+      Ok(done) => note(done.clone(), colors).into_any_element(),
+      Err(problem) => banner(problem.clone(), colors).into_any_element(),
+    });
     let Some(app) = &self.picked else {
-      return message("Pick an app to see what would be removed with it.", colors)
+      return div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap_4()
+        .children(result)
+        .child(message(
+          "Pick an app to see what would be removed with it.",
+          colors,
+        ))
         .into_any_element();
     };
-    let paths = |name: &'static str, paths: &[std::path::PathBuf]| {
+    let idle = self.removal.is_none();
+    let ready = self.plan.ready();
+    let selected = DATA.iter().position(|(data, _)| *data == self.data);
+    let this = cx.entity().downgrade();
+    let data = idle.then(|| {
+      Select::new(
+        "data",
+        DATA
+          .iter()
+          .map(|(_, label)| SelectOption::new(*label))
+          .collect(),
+        selected,
+        px(DATA_WIDTH),
+        move |ix, _, cx| {
+          let _ = this.update(cx, |this, cx| this.choose_data(DATA[ix].0, cx));
+        },
+      )
+    });
+    let action = if !idle {
+      Some(
+        Button::new("stop", "Stop", ButtonVariant::Secondary)
+          .on_click(cx.listener(|this, _, _, cx| this.stop(cx))),
+      )
+    } else if ready.is_some() && !self.asking && !job::is_running(cx) {
+      Some(
+        Button::new("uninstall", "Uninstall…", ButtonVariant::Primary).on_click(cx.listener(
+          |this, _, _, cx| {
+            this.asking = true;
+            this.result = None;
+            cx.notify();
+          },
+        )),
+      )
+    } else {
+      None
+    };
+    let question = ready.filter(|_| self.asking).map(|plan| {
+      let mut text = format!(
+        "{} and everything listed to remove go to the Trash.",
+        app.name
+      );
+      if plan.open {
+        text.push_str(" The app is open and will be closed: save your work in it first.");
+      }
+      confirm(
+        text,
+        "Uninstall now",
+        cx.listener(|this, _, _, cx| {
+          this.asking = false;
+          cx.notify();
+        }),
+        cx.listener(|this, _, window, cx| this.remove(window, cx)),
+        colors,
+      )
+    });
+    let progress = self
+      .removal
+      .as_ref()
+      .map(|removal| Self::progress(removal, colors, window, cx));
+    let plan = match &self.plan {
+      Load::Idle | Load::Loading => {
+        message("Checking what this app leaves behind…", colors).into_any_element()
+      }
+      Load::Failed(problem) => banner(problem.clone(), colors).into_any_element(),
+      Load::Ready(plan) => Self::listing(plan, colors).into_any_element(),
+    };
+    div()
+      .flex_1()
+      .min_w_0()
+      .min_h_0()
+      .flex()
+      .flex_col()
+      .gap_4()
+      .child(
+        div()
+          .flex_none()
+          .flex()
+          .items_center()
+          .justify_between()
+          .gap_4()
+          .child(heading(app.name.clone()).min_w_0().truncate())
+          .children(action),
+      )
+      .children(data)
+      .children(result)
+      .children(question)
+      .children(progress)
+      .child(plan)
+      .into_any_element()
+  }
+
+  fn listing(plan: &Plan, colors: Colors) -> impl IntoElement {
+    let paths = |name: &'static str, paths: &[PathBuf]| {
       (!paths.is_empty()).then(|| {
         div()
           .flex_none()
@@ -115,31 +496,21 @@ impl Uninstall {
           .children(paths.iter().map(|path| note(short_path(path), colors)))
       })
     };
-    let plan = match &self.plan {
-      Load::Idle | Load::Loading => {
-        message("Checking what this app leaves behind…", colors).into_any_element()
-      }
-      Load::Failed(problem) => banner(problem.clone(), colors).into_any_element(),
-      Load::Ready(plan) => scroll("plan")
-        .children(paths("Removed", &plan.files))
-        .children(paths("Your data in the app, also removed", &plan.data))
-        .children(paths("Kept", &plan.kept))
-        .child(note(
-          "nir only shows the plan for now. It can't uninstall yet.",
-          colors,
-        ))
-        .into_any_element(),
-    };
-    div()
-      .flex_1()
-      .min_w_0()
-      .min_h_0()
-      .flex()
-      .flex_col()
-      .gap_4()
-      .child(heading(app.name.clone()))
-      .child(plan)
-      .into_any_element()
+    scroll("plan")
+      .children(
+        plan
+          .warnings
+          .iter()
+          .map(|text| warning(text.clone(), colors).flex_none()),
+      )
+      .children(paths("To remove", &plan.files))
+      .children(paths("To remove from the system", &plan.system))
+      .children(paths("To remove: your data in the app", &plan.data))
+      .children(paths("To keep: your data", &plan.kept))
+      .children(paths(
+        "To keep: system files mo never removes",
+        &plan.kept_system,
+      ))
   }
 }
 
@@ -147,7 +518,7 @@ impl Render for Uninstall {
   fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
     let colors = Colors::active(cx);
     let mut actions = Vec::new();
-    if !self.apps.is_loading() {
+    if !self.apps.is_loading() && self.removal.is_none() {
       let listed = self.apps.ready().is_some();
       actions.push(
         Button::new(
@@ -210,7 +581,7 @@ impl Render for Uninstall {
               )
               .child(scroll("apps").gap_0p5().children(rows)),
           )
-          .child(self.details(colors))
+          .child(self.details(colors, window, cx))
           .into_any_element()
       }
     };
