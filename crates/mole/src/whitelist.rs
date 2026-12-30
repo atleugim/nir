@@ -25,7 +25,7 @@ pub fn is_ready(home: &Path) -> bool {
 pub fn protect(home: &Path, target: &Path) -> Result<(), Error> {
   if !is_ready(home) {
     return Err(Error::Unreadable(
-      "mo has not made its list of protected paths yet",
+      "the list of protected paths is not available",
     ));
   }
   let target = target

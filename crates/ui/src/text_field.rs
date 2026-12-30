@@ -41,14 +41,9 @@ pub struct TextField {
   /// in view: what the mouse and the IME measure against.
   layout: Option<(ShapedLine, Bounds<Pixels>, Pixels)>,
   selecting: bool,
-  /// Whether dots are drawn in place of the text.
-  hidden: bool,
   /// Shown while there is no text.
   placeholder: SharedString,
 }
-
-/// Drawn for each character of a hidden text.
-const DOT: char = '•';
 
 /// The box a text field sits in, with a ring while `focused`. The caller adds the field, which
 /// takes the box's text size.
@@ -97,7 +92,6 @@ impl TextField {
       cursor_color: colors.cursor,
       layout: None,
       selecting: false,
-      hidden: false,
       placeholder: SharedString::default(),
     }
   }
@@ -106,34 +100,6 @@ impl TextField {
   pub fn placeholder(mut self, placeholder: impl Into<SharedString>) -> Self {
     self.placeholder = placeholder.into();
     self
-  }
-
-  /// Draws dots in place of the text, which can't be copied out: for passwords.
-  pub fn hidden(mut self) -> Self {
-    self.hidden = true;
-    self
-  }
-
-  /// Where a byte offset of the text falls in what is drawn.
-  fn drawn(&self, index: usize) -> usize {
-    if self.hidden {
-      self.buffer.text()[..index].chars().count() * DOT.len_utf8()
-    } else {
-      index
-    }
-  }
-
-  /// Where a byte offset of what is drawn falls in the text.
-  fn undrawn(&self, index: usize) -> usize {
-    if self.hidden {
-      let text = self.buffer.text();
-      text
-        .char_indices()
-        .nth(index / DOT.len_utf8())
-        .map_or(text.len(), |(at, _)| at)
-    } else {
-      index
-    }
   }
 
   /// Whether the keyboard is in this field.
@@ -192,7 +158,7 @@ impl TextField {
       "a" if command => buffer.select_all(),
       "c" | "x" if command => {
         let selected = buffer.selected_text().to_string();
-        if !selected.is_empty() && !self.hidden {
+        if !selected.is_empty() {
           cx.write_to_clipboard(ClipboardItem::new_string(selected));
           if keystroke.key == "x" {
             buffer.insert("");
@@ -213,7 +179,7 @@ impl TextField {
 
   fn index_at(&self, position: Point<Pixels>) -> Option<usize> {
     let (line, bounds, scroll) = self.layout.as_ref()?;
-    Some(self.undrawn(line.closest_index_for_x(position.x - bounds.origin.x + *scroll)))
+    Some(line.closest_index_for_x(position.x - bounds.origin.x + *scroll))
   }
 
   fn on_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -321,7 +287,7 @@ impl EntityInputHandler for TextField {
   ) -> Option<Bounds<Pixels>> {
     let (line, bounds, scroll) = self.layout.as_ref()?;
     let start = self.buffer.offset_from_utf16(range_utf16.start);
-    let x = bounds.origin.x + line.x_for_index(self.drawn(start)) - *scroll;
+    let x = bounds.origin.x + line.x_for_index(start) - *scroll;
     Some(Bounds::new(
       point(x, bounds.origin.y),
       size(px(1.0), bounds.size.height),
@@ -342,18 +308,10 @@ impl EntityInputHandler for TextField {
 impl Render for TextField {
   fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
     let entity = cx.entity();
-    let text = if self.hidden {
-      DOT.to_string().repeat(self.buffer.text().chars().count())
-    } else {
-      self.buffer.text().to_string()
-    };
+    let text = self.buffer.text().to_string();
     let selection = self.buffer.selection();
-    let selection = self.drawn(selection.start)..self.drawn(selection.end);
-    let cursor = self.drawn(self.buffer.cursor());
-    let marked = self
-      .buffer
-      .marked()
-      .map(|marked| self.drawn(marked.start)..self.drawn(marked.end));
+    let cursor = self.buffer.cursor();
+    let marked = self.buffer.marked();
     let focused = self.focus.is_focused(window);
     let (text_color, selection_color, cursor_color) =
       (self.text_color, self.selection_color, self.cursor_color);

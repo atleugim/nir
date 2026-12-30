@@ -3,6 +3,7 @@
 use gpui::{Context, IntoElement, Render, SharedString, Task as Work, Window, div, prelude::*};
 use mole::command::{Cancel, Mole};
 use mole::optimize::{self, Task};
+use ui::alert_dialog::AlertDialog;
 use ui::button::{Button, ButtonVariant};
 use ui::card::{banner, card_row};
 use ui::colors::Colors;
@@ -10,7 +11,7 @@ use ui::text::note;
 
 use crate::clean::edges;
 use crate::job;
-use crate::page::{Load, confirm, message, page, scroll};
+use crate::page::{Load, message, page, scroll};
 
 pub(crate) struct Optimize {
   mole: Mole,
@@ -105,7 +106,7 @@ impl Render for Optimize {
       actions.push(
         Button::new(
           "look",
-          "Check",
+          "Preview",
           if ready {
             ButtonVariant::Secondary
           } else {
@@ -115,9 +116,9 @@ impl Render for Optimize {
         .on_click(cx.listener(|this, _, _, cx| this.look(cx)))
         .into_any_element(),
       );
-      if ready && !self.asking && !job::is_running(cx) {
+      if ready && !job::is_running(cx) {
         actions.push(
-          Button::new("optimize", "Optimize…", ButtonVariant::Primary)
+          Button::new("optimize", "Optimize", ButtonVariant::Primary)
             .on_click(cx.listener(|this, _, _, cx| {
               this.asking = true;
               cx.notify();
@@ -129,16 +130,16 @@ impl Render for Optimize {
 
     let content = match &self.tasks {
       Load::Idle => message(
-        "Check first to see what each task would do on this computer.",
+        "Run a preview to review each task before making changes.",
         colors,
       )
       .into_any_element(),
       Load::Loading if self.done => message(
-        "Optimizing. mo may ask for your administrator password in another window…",
+        "Optimizing… Your administrator password may be requested in a separate window.",
         colors,
       )
       .into_any_element(),
-      Load::Loading => message("Checking…", colors).into_any_element(),
+      Load::Loading => message("Preparing the preview…", colors).into_any_element(),
       Load::Failed(problem) => banner(problem.clone(), colors).into_any_element(),
       Load::Ready(tasks) => {
         let last = tasks.len().saturating_sub(1);
@@ -149,22 +150,23 @@ impl Render for Optimize {
           .flex_col()
           .gap_4()
           .when(self.asking, |content| {
-            content.child(confirm(
-              "Every task runs. Some restart services or ask for your administrator password.",
-              "Optimize now",
+            content.child(AlertDialog::new(
+              "confirm-optimize",
+              "Run all optimization tasks?",
+              "Some tasks may restart system services or require your administrator password.",
+              "Optimize",
               cx.listener(|this, _, _, cx| {
                 this.asking = false;
                 cx.notify();
               }),
               cx.listener(|this, _, _, cx| this.run(cx)),
-              colors,
             ))
           })
           .child(note(
             if self.done {
-              "Result of each task"
+              "Results"
             } else {
-              "Preview: nothing has changed yet"
+              "Preview · No changes made"
             },
             colors,
           ))
@@ -186,7 +188,7 @@ impl Render for Optimize {
     };
     page(
       "Optimize",
-      "System maintenance tasks.",
+      "Run system maintenance tasks.",
       actions,
       content,
       colors,

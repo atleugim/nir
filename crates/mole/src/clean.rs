@@ -81,7 +81,7 @@ fn list_path(home: &Path) -> PathBuf {
 
 fn parse(output: &str, list: &str) -> Result<Preview, Error> {
   if !output.contains("Dry run complete") {
-    return Err(Error::Unreadable("the preview did not finish"));
+    return Err(Error::Unreadable("incomplete preview"));
   }
   let mut sections: Vec<Section> = Vec::new();
   let mut total = None;

@@ -1,5 +1,7 @@
 //! The installed apps, and what removing one would take with it.
 
+#[cfg(unix)]
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::time::Duration;
@@ -7,8 +9,14 @@ use std::time::Duration;
 use serde::Deserialize;
 
 use crate::Error;
+#[cfg(unix)]
+use crate::command::search_path;
 use crate::command::{Cancel, Mole};
+#[cfg(unix)]
+use crate::homebrew;
 use crate::purge::from_home;
+#[cfg(unix)]
+use crate::sudo::{Access, Sudo};
 #[cfg(unix)]
 use crate::terminal::{Heard, Terminal};
 use crate::text::parse_size;
@@ -21,6 +29,9 @@ pub struct App {
   pub size: String,
   /// `App` or `Homebrew` on macOS, `Registry` or `WindowsStore` on Windows.
   pub source: String,
+  /// What the package manager calls it.
+  #[serde(default)]
+  pub uninstall_name: String,
 }
 
 /// What Mole would remove, and what it would leave.
@@ -61,6 +72,26 @@ impl Plan {
     }
   }
 
+  /// Everything that goes.
+  pub fn going(&self) -> impl Iterator<Item = &PathBuf> {
+    self.files.iter().chain(&self.system).chain(&self.data)
+  }
+
+  /// This plan once `gone` went with another app, as Mole no longer finds it.
+  pub fn without(&self, gone: &[PathBuf]) -> Self {
+    let left = |paths: &[PathBuf]| -> Vec<PathBuf> {
+      let paths = paths.iter().filter(|path| !gone.contains(path));
+      paths.cloned().collect()
+    };
+    Self {
+      files: left(&self.files),
+      system: left(&self.system),
+      data: left(&self.data),
+      kept: left(&self.kept),
+      ..self.clone()
+    }
+  }
+
   /// Whether both would do the same, in any order.
   #[cfg(unix)]
   fn matches(&self, other: &Self) -> bool {
@@ -87,22 +118,33 @@ pub struct Target<'a> {
   pub home: &'a Path,
 }
 
+/// Runs commands as the administrator, once the person allows it.
+pub trait Administrator: Send {
+  /// Asks the person, unless they already allowed it. Returns whether they do.
+  fn allow(&mut self) -> bool;
+  /// Runs a program by its full path. Returns its exit code and the first line it printed.
+  fn run(&mut self, command: &[&str]) -> std::io::Result<(i32, String)>;
+}
+
 /// The end of the question Mole asks under a plan. Nothing is removed before its answer.
 const QUESTION: &str = "Enter confirm, ESC cancel:";
 
-/// What `sudo` asks with, to tell its question from anything else on the screen.
+/// What the system's `sudo` would ask with. Nothing is meant to reach it, and nobody would see it.
 #[cfg(unix)]
 const PASSWORD: &str = "nir-password:";
 
 /// Asks what removing the app would do. The app goes by its path: two may share a name.
 #[cfg(unix)]
 pub fn plan(mole: &Mole, target: Target, cancel: &Cancel) -> Result<Plan, Error> {
-  let (mut terminal, plan) = ask(mole, target, true, cancel)?;
+  let (mut terminal, plan) = ask(mole, target, None, cancel)?;
   answer(&mut terminal, b"q")?;
   while terminal.read(SOON) != Heard::End {}
   terminal.finish()?;
   if cancel.is_cancelled() {
     return Err(Error::Failed("stopped".into()));
+  }
+  if plan.homebrew {
+    homebrew::check(&target.app.uninstall_name)?;
   }
   Ok(plan)
 }
@@ -110,19 +152,41 @@ pub fn plan(mole: &Mole, target: Target, cancel: &Cancel) -> Result<Plan, Error>
 /// Removes the app and what goes with it, to the Trash unless [`Plan::homebrew`], as long as Mole's
 /// plan is still `shown`, which may be [`Plan::choose`] of the one [`plan`] gave.
 ///
-/// `password` is called when an administrator has to allow it, with whether the last one was
-/// wrong; without an answer the run stops. `on_step` gets what Mole is doing. Returns what Mole
-/// has to say about the result.
+/// `administrator` is used only for an app in a folder the person can't change. `on_step` gets what
+/// Mole is doing. Returns what Mole has to say about the result.
 #[cfg(unix)]
 pub fn remove(
   mole: &Mole,
   target: Target,
   shown: &Plan,
   cancel: &Cancel,
-  mut password: impl FnMut(bool) -> Option<String>,
+  administrator: &mut dyn Administrator,
+  on_step: impl FnMut(&str),
+) -> Result<Vec<String>, Error> {
+  let app = target.app.path.to_string_lossy();
+  let sudo = Sudo::new()?;
+  let (result, access) = sudo.during(&app, shown.homebrew, administrator, || {
+    carry_out(mole, target, shown, &sudo, cancel, on_step)
+  })?;
+  match result {
+    Err(Error::Failed(_)) if access == Access::Denied && !cancel.is_cancelled() => {
+      Err(Error::Denied)
+    }
+    result => result,
+  }
+}
+
+/// [`remove`], with `sudo` in the place of the system's.
+#[cfg(unix)]
+fn carry_out(
+  mole: &Mole,
+  target: Target,
+  shown: &Plan,
+  sudo: &Sudo,
+  cancel: &Cancel,
   mut on_step: impl FnMut(&str),
 ) -> Result<Vec<String>, Error> {
-  let (mut terminal, mut plan) = ask(mole, target, false, cancel)?;
+  let (mut terminal, mut plan) = ask(mole, target, Some(sudo), cancel)?;
   let goes = |path: &Path| shown.data.iter().any(|data| data == path);
   if !plan.matches(shown) && plan.choose(goes).matches(shown) {
     choose(&mut terminal, plan.personal().count(), goes, target.home)?;
@@ -136,20 +200,15 @@ pub fn remove(
   }
   let start = terminal.mark();
   answer(&mut terminal, b"\r")?;
-  let mut asked_at = start;
-  let mut asked = false;
   loop {
-    let text = terminal.since(asked_at);
+    let text = terminal.since(start);
     let line = text.lines().last().unwrap_or_default().trim();
     if line == PASSWORD || line == "Password:" {
-      asked_at = terminal.mark();
-      match password(asked) {
-        // `sudo` turns the echo off before it asks, so this never comes back as output.
-        Some(password) => terminal.send(format!("{password}\n").as_bytes())?,
-        None => cancel.cancel(),
-      }
-      asked = true;
-    } else if let Some(step) = line.strip_suffix("...") {
+      return Err(Error::Failed(
+        "administrator access was requested unexpectedly, and the operation was stopped".into(),
+      ));
+    }
+    if let Some(step) = line.strip_suffix("...") {
       on_step(step.trim_start_matches(|char: char| !char.is_alphanumeric()));
     }
     if terminal.read(SOON) == Heard::End {
@@ -164,12 +223,13 @@ pub fn remove(
   result(&output, ended_well)
 }
 
-/// Starts removing the app and reads up to Mole's question, with the plan above it.
+/// Starts removing the app and reads up to Mole's question, with the plan above it. Without `sudo`
+/// nothing can be removed: Mole only shows the plan.
 #[cfg(unix)]
 fn ask(
   mole: &Mole,
   target: Target,
-  dry_run: bool,
+  sudo: Option<&Sudo>,
   cancel: &Cancel,
 ) -> Result<(Terminal, Plan), Error> {
   let Target { app, home } = target;
@@ -179,17 +239,33 @@ fn ask(
     .filter(|_| app.path.is_absolute())
     .ok_or(Error::Unreadable("the app's path"))?;
   let mut args = vec!["uninstall"];
-  args.extend(dry_run.then_some("--dry-run"));
+  args.extend(sudo.is_none().then_some("--dry-run"));
   args.push(path);
   // Set here, so that a value in nir's own environment can't turn the Trash off.
-  let env = [("SUDO_PROMPT", PASSWORD), ("MOLE_DELETE_MODE", "trash")];
+  let mut env: Vec<(&str, &OsStr)> = vec![
+    ("SUDO_PROMPT", PASSWORD.as_ref()),
+    ("MOLE_DELETE_MODE", "trash".as_ref()),
+    // It fails at once instead of asking for a password.
+    ("HOMEBREW_NO_SUDO", "1".as_ref()),
+  ];
+  let search = sudo.map(|sudo| {
+    let folders = search_path(mole.program());
+    let folders = std::env::split_paths(&folders);
+    std::env::join_paths(std::iter::once(sudo.dir().to_path_buf()).chain(folders))
+  });
+  let search = search
+    .transpose()
+    .map_err(|error| Error::Io(error.to_string()))?;
+  env.extend(search.as_deref().map(|search| ("PATH", search)));
   let mut terminal = Terminal::open(mole, &args, &env, cancel)?;
   let output = question(&mut terminal, cancel)?;
   let plan = parse_plan(&output, home).and_then(|plan| {
     if plan.files.contains(&app.path) {
       Ok(plan)
     } else {
-      Err(Error::Unreadable("the plan leaves out the app picked"))
+      Err(Error::Unreadable(
+        "the plan does not include the selected app",
+      ))
     }
   });
   match plan {
@@ -258,7 +334,7 @@ fn choose(
 }
 
 #[cfg(unix)]
-const LOST: Error = Error::Unreadable("its list of your data");
+const LOST: Error = Error::Unreadable("the list of user data");
 
 /// The row Mole's list is on.
 #[cfg(unix)]
@@ -329,7 +405,7 @@ fn answer(terminal: &mut Terminal, key: &[u8]) -> Result<(), Error> {
       return Ok(());
     }
   }
-  Err(Error::Unreadable("it did not take the answer"))
+  Err(Error::Unreadable("the confirmation was not accepted"))
 }
 
 /// How long to wait for output before looking around.
@@ -338,7 +414,7 @@ const SOON: Duration = Duration::from_millis(500);
 
 #[cfg(not(unix))]
 pub fn plan(_: &Mole, _: Target, _: &Cancel) -> Result<Plan, Error> {
-  Err(Error::Failed("not available on this system yet".into()))
+  Err(Error::Failed("not available on this platform".into()))
 }
 
 #[cfg(not(unix))]
@@ -347,10 +423,10 @@ pub fn remove(
   _: Target,
   _: &Plan,
   _: &Cancel,
-  _: impl FnMut(bool) -> Option<String>,
+  _: &mut dyn Administrator,
   _: impl FnMut(&str),
 ) -> Result<Vec<String>, Error> {
-  Err(Error::Failed("not available on this system yet".into()))
+  Err(Error::Failed("not available on this platform".into()))
 }
 
 /// What Mole said about a finished run, or why it failed.
@@ -415,7 +491,7 @@ pub fn parse_plan(output: &str, home: &Path) -> Result<Plan, Error> {
     Data,
     Kept,
   }
-  const UNKNOWN: Error = Error::Unreadable("a line of the plan");
+  const UNKNOWN: Error = Error::Unreadable("unrecognized item in the plan");
   let (_, body) = output
     .rsplit_once("Files to be removed")
     .ok_or(Error::Unreadable("the plan"))?;
@@ -476,8 +552,10 @@ pub fn parse_plan(output: &str, home: &Path) -> Result<Plan, Error> {
     }
   }
   if !asked {
-    return Err(Error::Unreadable("the plan did not finish"));
+    return Err(Error::Unreadable("incomplete plan"));
   }
+  // Mole also lists an app in the system's own folders among what it finds there.
+  plan.kept_system.retain(|path| !plan.files.contains(path));
   Ok(plan)
 }
 
@@ -524,6 +602,29 @@ mod tests {
     assert_eq!(plan.warnings, ["Leftovers kept (scan timed out)"]);
     assert!(plan.open);
     assert!(!plan.homebrew);
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn what_went_with_another_app_is_no_longer_expected() {
+    let plan = parse_plan(PLAN, Path::new(HOME)).expect("the fixture is Mole's plan");
+    let gone = [plan.data[0].clone()];
+    let left = plan.without(&gone);
+    assert_eq!(left.data, plan.data[1..]);
+    assert_eq!(left.files, plan.files);
+    assert_eq!(left.going().count(), plan.going().count() - 1);
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn an_app_that_goes_is_not_among_what_stays() {
+    let app = "/Library/Input Methods/Notes.app";
+    let plan = PLAN
+      .replace("/Applications/Notes Plus.app", app)
+      .replace("/Library/Application Support/Notes", app);
+    let plan = parse_plan(&plan, Path::new(HOME)).expect("it is Mole's plan");
+    assert_eq!(plan.files, [Path::new(app)]);
+    assert!(plan.kept_system.is_empty());
   }
 
   #[cfg(unix)]
@@ -583,7 +684,7 @@ mod tests {
     );
   }
 
-  /// A stand-in for `mo` that shows a plan, waits for a key and asks for a password.
+  /// A stand-in for `mo` that shows a plan, waits for a key and needs the administrator.
   #[cfg(unix)]
   mod with_a_terminal {
     use super::*;
@@ -633,13 +734,11 @@ done
 echo
 [ -z "$key" ] || exit 0
 [ "$1" = uninstall ] && [ "$2" = --dry-run ] && exit 4
-tries=0
-while :; do
-  stty -echo; printf '%s' "$SUDO_PROMPT"; IFS= read -r given; stty echo; echo
-  [ "$given" = right ] && break
-  tries=$((tries + 1)); [ $tries -lt 3 ] || { echo "Admin access denied"; exit 1; }
-  echo "Sorry, try again."
-done
+if [ -f "$dir/prompt" ]; then printf '%s' "$SUDO_PROMPT"; read -r given; fi
+sudo -n true || sudo -v < /dev/tty || { echo "Admin access denied"; exit 1; }
+size=$(sudo -n du -skP /Applications/Fake.app) || exit 1
+sudo -n /bin/rm -rf /Applications/Fake.app && exit 1
+echo "$size" > "$dir/size"
 printf '⠖ Uninstalling Fake...\r'
 echo "${on[*]}" > "$dir/removed"
 ( sleep 1; touch "$dir/tidied" ) > /dev/null 2>&1 < /dev/null &
@@ -656,6 +755,7 @@ printf '\n====\nUninstall complete\nRemoved 1 app · 1KB: Fake\n====\n'
             path: "/Applications/Fake.app".into(),
             size: "1KB".into(),
             source: "App".into(),
+            uninstall_name: String::new(),
           },
           dir,
         }
@@ -672,23 +772,43 @@ printf '\n====\nUninstall complete\nRemoved 1 app · 1KB: Fake\n====\n'
         plan(&self.mole, self.target(), &Cancel::default()).expect("a plan")
       }
 
-      fn remove(
-        &self,
-        shown: &Plan,
-        password: impl FnMut(bool) -> Option<String>,
-      ) -> Result<Vec<String>, Error> {
+      fn remove(&self, shown: &Plan, person: &mut Person) -> Result<Vec<String>, Error> {
         remove(
           &self.mole,
           self.target(),
           shown,
           &Cancel::default(),
-          password,
+          person,
           |step| assert_eq!(step, "Uninstalling Fake"),
         )
       }
 
       fn removed(&self) -> bool {
         self.dir.join("removed").exists()
+      }
+    }
+
+    /// Who is asked to allow it.
+    struct Person {
+      allows: bool,
+      asked: usize,
+    }
+
+    impl Person {
+      fn who(allows: bool) -> Self {
+        Self { allows, asked: 0 }
+      }
+    }
+
+    impl Administrator for Person {
+      fn allow(&mut self) -> bool {
+        self.asked += 1;
+        self.allows
+      }
+
+      fn run(&mut self, command: &[&str]) -> std::io::Result<(i32, String)> {
+        assert_eq!(command, ["/usr/bin/du", "-skP", "/Applications/Fake.app"]);
+        Ok((0, "12 /Applications/Fake.app".into()))
       }
     }
 
@@ -708,13 +828,12 @@ printf '\n====\nUninstall complete\nRemoved 1 app · 1KB: Fake\n====\n'
     #[test]
     fn a_plan_still_the_same_is_carried_out() {
       let fake = Fake::new("same");
-      let mut asked = Vec::new();
-      let result = fake.remove(&fake.plan(), |again| {
-        asked.push(again);
-        Some(if again { "right" } else { "wrong" }.into())
-      });
+      let mut person = Person::who(true);
+      let result = fake.remove(&fake.plan(), &mut person);
       assert_eq!(result, Ok(Vec::new()));
-      assert_eq!(asked, [false, true]);
+      assert_eq!(person.asked, 1);
+      let size = std::fs::read_to_string(fake.dir.join("size")).expect("the size");
+      assert_eq!(size, "12 /Applications/Fake.app\n");
       assert!(fake.removed());
       let calls = std::fs::read_to_string(fake.dir.join("calls")).expect("the calls");
       assert_eq!(
@@ -731,7 +850,7 @@ printf '\n====\nUninstall complete\nRemoved 1 app · 1KB: Fake\n====\n'
       let home = Path::new(HOME);
       assert_eq!(plan.data, [home.join("one"), home.join("three")]);
       let shown = plan.choose(|path| !path.ends_with("one"));
-      let result = fake.remove(&shown, |_| Some("right".into()));
+      let result = fake.remove(&shown, &mut Person::who(true));
       assert_eq!(result, Ok(Vec::new()));
       let marks = std::fs::read_to_string(fake.dir.join("removed")).expect("it was removed");
       assert_eq!(marks, "0 1 1\n");
@@ -742,7 +861,7 @@ printf '\n====\nUninstall complete\nRemoved 1 app · 1KB: Fake\n====\n'
       let fake = Fake::new("stuck");
       std::fs::write(fake.dir.join("stuck"), "").expect("the list stops working");
       let shown = fake.plan().choose(|_| false);
-      let result = fake.remove(&shown, |_| panic!("it went on"));
+      let result = fake.remove(&shown, &mut Person::who(true));
       assert_eq!(result, Err(LOST));
       assert!(!fake.removed());
       // Nor is it left at a question.
@@ -757,7 +876,7 @@ printf '\n====\nUninstall complete\nRemoved 1 app · 1KB: Fake\n====\n'
     #[test]
     fn what_mole_leaves_running_gets_to_finish() {
       let fake = Fake::new("background");
-      let result = fake.remove(&fake.plan(), |_| Some("right".into()));
+      let result = fake.remove(&fake.plan(), &mut Person::who(true));
       assert_eq!(result, Ok(Vec::new()));
       let tidied = fake.dir.join("tidied");
       assert!(!tidied.exists(), "it was not left running");
@@ -773,24 +892,29 @@ printf '\n====\nUninstall complete\nRemoved 1 app · 1KB: Fake\n====\n'
       let fake = Fake::new("changed");
       let shown = fake.plan();
       std::fs::write(fake.dir.join("extra"), "").expect("the plan changes");
-      let result = fake.remove(&shown, |_| panic!("it went on"));
+      let result = fake.remove(&shown, &mut Person::who(true));
       assert_eq!(result, Err(Error::Changed));
       assert!(!fake.removed());
     }
 
     #[test]
-    fn no_password_removes_nothing() {
-      let fake = Fake::new("no-password");
-      let result = fake.remove(&fake.plan(), |_| None);
-      assert_eq!(result, Err(Error::Failed("stopped".into())));
+    fn a_refusal_removes_nothing() {
+      let fake = Fake::new("refused");
+      let mut person = Person::who(false);
+      let result = fake.remove(&fake.plan(), &mut person);
+      assert_eq!(result, Err(Error::Denied));
+      assert_eq!(person.asked, 1);
       assert!(!fake.removed());
     }
 
     #[test]
-    fn a_wrong_password_removes_nothing() {
-      let fake = Fake::new("wrong-password");
-      let result = fake.remove(&fake.plan(), |_| Some("wrong".into()));
-      assert_eq!(result, Err(Error::Failed("Admin access denied".into())));
+    fn a_question_for_a_password_ends_the_run() {
+      let fake = Fake::new("prompt");
+      std::fs::write(fake.dir.join("prompt"), "").expect("it will ask");
+      let mut person = Person::who(true);
+      let result = fake.remove(&fake.plan(), &mut person);
+      assert!(matches!(result, Err(Error::Failed(_))), "{result:?}");
+      assert_eq!(person.asked, 0);
       assert!(!fake.removed());
     }
   }

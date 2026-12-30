@@ -1,5 +1,6 @@
 //! Running `mo` in a terminal nobody sees, for what it only does when a person can answer it.
 
+use std::ffi::OsStr;
 use std::io::{Read, Write};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::Duration;
@@ -40,7 +41,7 @@ impl Terminal {
   pub(crate) fn open(
     mole: &Mole,
     args: &[&str],
-    env: &[(&str, &str)],
+    env: &[(&str, &OsStr)],
     cancel: &Cancel,
   ) -> Result<Self, Error> {
     let pair = native_pty_system()

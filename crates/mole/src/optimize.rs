@@ -13,7 +13,7 @@ pub struct Task {
 pub fn preview(mole: &Mole, cancel: &Cancel) -> Result<Vec<Task>, Error> {
   let output = mole.run_with(&["optimize", "--dry-run"], cancel, |_| {})?;
   if !output.contains("Dry Run Complete") {
-    return Err(Error::Unreadable("the preview did not finish"));
+    return Err(Error::Unreadable("incomplete preview"));
   }
   Ok(parse(&output))
 }

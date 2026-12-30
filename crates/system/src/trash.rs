@@ -45,7 +45,7 @@ impl Snapshot {
   /// Moves it to the Trash, unless something else is there now.
   pub fn trash(&self, root: &Path) -> io::Result<()> {
     if Self::take(&self.path, root)? != *self {
-      return Err(io::Error::other("it changed since the preview"));
+      return Err(io::Error::other("the folder changed after the preview"));
     }
     move_to_trash(&self.path)
   }
@@ -81,7 +81,7 @@ fn move_to_trash(path: &Path) -> io::Result<()> {
 fn move_to_trash(_path: &Path) -> io::Result<()> {
   Err(io::Error::new(
     io::ErrorKind::Unsupported,
-    "not available on this system yet",
+    "not available on this platform",
   ))
 }
 
