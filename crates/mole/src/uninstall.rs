@@ -54,6 +54,7 @@ pub enum Data {
 }
 
 impl Data {
+  #[cfg(unix)]
   fn flag(self) -> Option<&'static str> {
     match self {
       Self::Own => None,
