@@ -55,7 +55,12 @@ impl Terminal {
       .master
       .take_writer()
       .map_err(|error| Error::Io(error.to_string()))?;
-    let mut command = CommandBuilder::new(mole.program());
+    // When `mo` ends, the system hangs up on all it left in this terminal, and Mole finishes some
+    // work, such as the Dock's, after that. An ignored signal stays ignored in what a program
+    // starts. A cancel uses another signal.
+    let mut command = CommandBuilder::new("/bin/sh");
+    command.args(["-c", r#"trap "" HUP; exec "$0" "$@""#]);
+    command.arg(mole.program());
     command.args(args);
     command.env("PATH", search_path(mole.program()));
     command.env("TERM", "xterm-256color");

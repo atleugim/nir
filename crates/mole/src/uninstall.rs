@@ -38,6 +38,8 @@ pub struct Plan {
   pub kept_system: Vec<PathBuf>,
   /// What Mole warns about, such as leftovers it could not check.
   pub warnings: Vec<String>,
+  /// Whether Homebrew removes the app. It deletes it for good, and only the rest goes to the Trash.
+  pub homebrew: bool,
   /// Whether the app is open. Mole closes it before removing it.
   pub open: bool,
 }
@@ -98,7 +100,7 @@ pub fn plan(mole: &Mole, target: Target, cancel: &Cancel) -> Result<Plan, Error>
   Ok(plan)
 }
 
-/// Moves the app and what goes with it to the Trash, as long as Mole's plan is still `shown`.
+/// Removes the app and what goes with it, to the Trash unless [`Plan::homebrew`], as long as Mole's plan is still `shown`.
 ///
 /// `password` is called when an administrator has to allow it, with whether the last one was
 /// wrong; without an answer the run stops. `on_step` gets what Mole is doing. Returns what Mole
@@ -330,7 +332,10 @@ pub fn parse_plan(output: &str, home: &Path) -> Result<Plan, Error> {
     };
     match (mark, &part) {
       // The app's name over its files. A warning has the same mark, but is indented.
-      ("◎", Part::Files) if !raw.starts_with(' ') => {}
+      ("◎", Part::Files) if !raw.starts_with(' ') => {
+        let name = rest.rsplit_once(" · ").map_or(rest, |(name, _)| name);
+        plan.homebrew = name.trim_end().ends_with("[Brew]");
+      }
       ("✓", Part::Files) => plan.files.push(path(rest)?),
       ("✓", Part::Data) => plan.data.push(path(rest)?),
       ("⊙", Part::Kept) => plan.kept.push(path(rest)?),
@@ -367,9 +372,13 @@ mod tests {
     assert_eq!(apps[1].path, Path::new("/Applications/Notes Plus.app"));
   }
 
+  // Windows takes no path without a drive as absolute, so the plans mean nothing there.
+  #[cfg(unix)]
   const HOME: &str = "/Users/me";
+  #[cfg(unix)]
   const PLAN: &str = include_str!("../fixtures/macos-1.78.0/uninstall-plan.txt");
 
+  #[cfg(unix)]
   #[test]
   fn a_plan_tells_what_goes_from_what_stays() {
     let plan = parse_plan(PLAN, Path::new(HOME)).expect("the fixture is Mole's plan");
@@ -392,8 +401,18 @@ mod tests {
     );
     assert_eq!(plan.warnings, ["Leftovers kept (scan timed out)"]);
     assert!(plan.open);
+    assert!(!plan.homebrew);
   }
 
+  #[cfg(unix)]
+  #[test]
+  fn an_app_homebrew_removes_is_told_apart() {
+    let plan = PLAN.replace("◎ Notes Plus · 4.5MB", "◎ Notes Plus [Brew] · 4.5MB");
+    let plan = parse_plan(&plan, Path::new(HOME)).expect("it is Mole's plan");
+    assert!(plan.homebrew);
+  }
+
+  #[cfg(unix)]
   #[test]
   fn a_plan_with_anything_unknown_is_refused() {
     let home = Path::new(HOME);
@@ -471,6 +490,8 @@ while :; do
 done
 printf '⠖ Uninstalling Fake...\r'
 touch "$dir/removed"
+( sleep 1; touch "$dir/tidied" ) > /dev/null 2>&1 < /dev/null &
+disown
 printf '\n====\nUninstall complete\nRemoved 1 app · 1KB: Fake\n====\n'
 "#;
         std::fs::write(&program, script).expect("the stand-in is written");
@@ -550,6 +571,20 @@ printf '\n====\nUninstall complete\nRemoved 1 app · 1KB: Fake\n====\n'
         "trash uninstall --dry-run /Applications/Fake.app\n\
          trash uninstall --keep-data /Applications/Fake.app\n"
       );
+    }
+
+    #[test]
+    fn what_mole_leaves_running_gets_to_finish() {
+      let fake = Fake::new("background");
+      let result = fake.remove(&fake.plan(), |_| Some("right".into()));
+      assert_eq!(result, Ok(Vec::new()));
+      let tidied = fake.dir.join("tidied");
+      assert!(!tidied.exists(), "it was not left running");
+      let start = std::time::Instant::now();
+      while !tidied.exists() && start.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(50));
+      }
+      assert!(tidied.exists(), "it was cut short");
     }
 
     #[test]

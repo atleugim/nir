@@ -64,6 +64,8 @@ pub(crate) struct Uninstall {
   mole: Mole,
   search: Entity<TextField>,
   apps: Load<Vec<App>>,
+  /// Why the last scan failed, when there is an earlier list to keep showing.
+  scan_problem: Option<SharedString>,
   picked: Option<App>,
   data: Data,
   plan: Load<Plan>,
@@ -102,6 +104,7 @@ impl Uninstall {
       mole,
       search,
       apps: Load::Idle,
+      scan_problem: None,
       picked: None,
       data: Data::default(),
       plan: Load::Idle,
@@ -137,7 +140,13 @@ impl Uninstall {
       // The window may have closed meanwhile.
       let _ = this.update(cx, |this, cx| {
         this.scan = None;
-        this.apps = Load::from_result(apps);
+        this.scan_problem = None;
+        match apps {
+          Err(error) if this.apps.ready().is_some() => {
+            this.scan_problem = Some(format!("Couldn't rescan. {error}").into());
+          }
+          apps => this.apps = Load::from_result(apps),
+        }
         let gone = this.removal.is_none()
           && this.picked.as_ref().is_some_and(|picked| {
             let apps = this.apps.ready();
@@ -216,6 +225,7 @@ impl Uninstall {
     };
     self.asking = false;
     self.result = None;
+    let homebrew = plan.homebrew;
     let (events, incoming) = async_channel::unbounded();
     let run = {
       let (mole, app, data, cancel) = (self.mole.clone(), app.clone(), self.data, cancel.clone());
@@ -250,7 +260,7 @@ impl Uninstall {
         let _ = this.update_in(cx, |this, window, cx| this.hear(event, window, cx));
       }
       let result = run.await;
-      let _ = this.update(cx, |this, cx| this.finish(app, result, cx));
+      let _ = this.update(cx, |this, cx| this.finish(app, homebrew, result, cx));
     });
     self.removal = Some(Removal {
       cancel,
@@ -325,7 +335,13 @@ impl Uninstall {
     }
   }
 
-  fn finish(&mut self, app: App, result: Result<Vec<String>, mole::Error>, cx: &mut Context<Self>) {
+  fn finish(
+    &mut self,
+    app: App,
+    homebrew: bool,
+    result: Result<Vec<String>, mole::Error>,
+    cx: &mut Context<Self>,
+  ) {
     let stopped = self
       .removal
       .take()
@@ -333,7 +349,14 @@ impl Uninstall {
     job::finish(cx);
     match result {
       Ok(notes) => {
-        let mut text = format!("{} is in the Trash. Empty it to free the space.", app.name);
+        let mut text = if homebrew {
+          format!(
+            "Homebrew deleted {}. Its other files are in the Trash.",
+            app.name
+          )
+        } else {
+          format!("{} is in the Trash. Empty it to free the space.", app.name)
+        };
         for line in notes {
           text.push_str(&format!("\n{line}"));
         }
@@ -350,7 +373,7 @@ impl Uninstall {
       }
       Err(error) => {
         self.result = Some(Err(if stopped {
-          "Stopped. If the removal had started, some files may already be in the Trash.".into()
+          "Stopped. If the removal had started, part of the app may already be gone.".into()
         } else {
           error.to_string().into()
         }));
@@ -469,10 +492,18 @@ impl Uninstall {
       None
     };
     let question = ready.filter(|_| self.asking).map(|plan| {
-      let mut text = format!(
-        "{} and everything listed to remove go to the Trash.",
-        app.name
-      );
+      let mut text = if plan.homebrew {
+        format!(
+          "Homebrew deletes {} for good: you can't get it back from the Trash. Its other files \
+           listed to remove go to the Trash.",
+          app.name
+        )
+      } else {
+        format!(
+          "{} and everything listed to remove go to the Trash.",
+          app.name
+        )
+      };
       if plan.open {
         text.push_str(" The app is open and will be closed: save your work in it first.");
       }
@@ -600,7 +631,7 @@ impl Render for Uninstall {
               .child(note(app.size.clone(), colors).flex_none())
               .on_click(cx.listener(move |this, _, _, cx| this.pick(app.clone(), cx)))
           });
-        div()
+        let panes = div()
           .flex_1()
           .min_h_0()
           .flex()
@@ -620,7 +651,16 @@ impl Render for Uninstall {
               )
               .child(scroll("apps").gap_0p5().children(rows)),
           )
-          .child(self.details(colors, window, cx))
+          .child(self.details(colors, window, cx));
+        let problem = self.scan_problem.clone();
+        div()
+          .flex_1()
+          .min_h_0()
+          .flex()
+          .flex_col()
+          .gap_4()
+          .children(problem.map(|problem| banner(problem, colors).flex_none()))
+          .child(panes)
           .into_any_element()
       }
     };
