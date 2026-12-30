@@ -4,8 +4,8 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 
 use gpui::{
-  AnyElement, Context, Entity, IntoElement, Render, SharedString, Subscription, Task, Window, div,
-  prelude::*, px,
+  AnyElement, Context, Div, Entity, IntoElement, Render, SharedString, Stateful, Subscription,
+  Task, Window, div, prelude::*, px,
 };
 use mole::command::{Cancel, Mole};
 use mole::uninstall::{self, App, Data, Plan, Target};
@@ -16,7 +16,7 @@ use ui::row::{RowSize, list_row};
 use ui::select::{Select, SelectOption};
 use ui::text::{group_label, heading, note, warning};
 use ui::text_field::{FieldEvent, TextField, TextFieldColors, field_frame};
-use ui::tokens::ControlSize;
+use ui::tokens::{CONTROL_HEIGHT, ControlSize};
 
 use crate::job;
 use crate::page::{self, Load, confirm, message, page, scroll, short_path};
@@ -24,6 +24,8 @@ use crate::page::{self, Load, confirm, message, page, scroll, short_path};
 const LIST_WIDTH: f32 = 280.0;
 const DATA_WIDTH: f32 = 260.0;
 const PASSWORD_WIDTH: f32 = 220.0;
+/// How a plan about to be replaced is drawn.
+const UPDATING_OPACITY: f32 = 0.5;
 
 /// What can happen to the data in the app, in the order the choices are shown.
 const DATA: [(Data, &str); 3] = [
@@ -65,6 +67,8 @@ pub(crate) struct Uninstall {
   picked: Option<App>,
   data: Data,
   plan: Load<Plan>,
+  /// The last plan of the app picked, which stays on screen, dimmed, while another is made.
+  last_plan: Option<Plan>,
   asking: bool,
   removal: Option<Removal>,
   /// How the last removal ended.
@@ -90,6 +94,7 @@ impl Uninstall {
         },
         cx,
       )
+      .placeholder("Search apps")
     });
     cx.observe(&search, |_, _, cx| cx.notify()).detach();
     Self {
@@ -99,6 +104,7 @@ impl Uninstall {
       picked: None,
       data: Data::default(),
       plan: Load::Idle,
+      last_plan: None,
       asking: false,
       removal: None,
       result: None,
@@ -141,6 +147,8 @@ impl Uninstall {
     self.data = Data::default();
     self.result = None;
     self.picked = Some(app);
+    self.plan = Load::Idle;
+    self.last_plan = None;
     self.look(cx);
   }
 
@@ -159,7 +167,9 @@ impl Uninstall {
     self.cancel.cancel();
     self.cancel = Cancel::default();
     self.asking = false;
-    self.plan = Load::Loading;
+    if let Load::Ready(plan) = std::mem::replace(&mut self.plan, Load::Loading) {
+      self.last_plan = Some(plan);
+    }
     let (mole, cancel, data) = (self.mole.clone(), self.cancel.clone(), self.data);
     let plan = cx.background_executor().spawn(async move {
       let target = Target {
@@ -397,8 +407,9 @@ impl Uninstall {
     let ready = self.plan.ready();
     let selected = DATA.iter().position(|(data, _)| *data == self.data);
     let this = cx.entity().downgrade();
+    let updating = self.plan.is_loading() && self.last_plan.is_some();
     let data = idle.then(|| {
-      Select::new(
+      let select = Select::new(
         "data",
         DATA
           .iter()
@@ -409,23 +420,33 @@ impl Uninstall {
         move |ix, _, cx| {
           let _ = this.update(cx, |this, cx| this.choose_data(DATA[ix].0, cx));
         },
-      )
+      );
+      div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap_3()
+        .child(select)
+        .children(updating.then(|| note("Updating…", colors)))
     });
     let action = if !idle {
       Some(
         Button::new("stop", "Stop", ButtonVariant::Secondary)
           .on_click(cx.listener(|this, _, _, cx| this.stop(cx))),
       )
-    } else if ready.is_some() && !self.asking && !job::is_running(cx) {
-      Some(
-        Button::new("uninstall", "Uninstall…", ButtonVariant::Primary).on_click(cx.listener(
-          |this, _, _, cx| {
-            this.asking = true;
-            this.result = None;
-            cx.notify();
-          },
-        )),
-      )
+      .map(|button| div().child(button))
+    } else if (ready.is_some() || updating) && !self.asking && !job::is_running(cx) {
+      let button = Button::new("uninstall", "Uninstall…", ButtonVariant::Primary);
+      // It keeps its place while the plan is updated, but does nothing.
+      Some(if updating {
+        div().opacity(UPDATING_OPACITY).child(button)
+      } else {
+        div().child(button.on_click(cx.listener(|this, _, _, cx| {
+          this.asking = true;
+          this.result = None;
+          cx.notify();
+        })))
+      })
     } else {
       None
     };
@@ -452,12 +473,15 @@ impl Uninstall {
       .removal
       .as_ref()
       .map(|removal| Self::progress(removal, colors, window, cx));
-    let plan = match &self.plan {
-      Load::Idle | Load::Loading => {
+    let plan = match (&self.plan, &self.last_plan) {
+      (Load::Loading, Some(plan)) => Self::listing(plan, colors)
+        .opacity(UPDATING_OPACITY)
+        .into_any_element(),
+      (Load::Idle | Load::Loading, _) => {
         message("Checking what this app leaves behind…", colors).into_any_element()
       }
-      Load::Failed(problem) => banner(problem.clone(), colors).into_any_element(),
-      Load::Ready(plan) => Self::listing(plan, colors).into_any_element(),
+      (Load::Failed(problem), _) => banner(problem.clone(), colors).into_any_element(),
+      (Load::Ready(plan), _) => Self::listing(plan, colors).into_any_element(),
     };
     div()
       .flex_1()
@@ -473,6 +497,8 @@ impl Uninstall {
           .items_center()
           .justify_between()
           .gap_4()
+          // As tall as its button, which comes and goes.
+          .min_h(px(CONTROL_HEIGHT))
           .child(heading(app.name.clone()).min_w_0().truncate())
           .children(action),
       )
@@ -484,7 +510,7 @@ impl Uninstall {
       .into_any_element()
   }
 
-  fn listing(plan: &Plan, colors: Colors) -> impl IntoElement {
+  fn listing(plan: &Plan, colors: Colors) -> Stateful<Div> {
     let paths = |name: &'static str, paths: &[PathBuf]| {
       (!paths.is_empty()).then(|| {
         div()

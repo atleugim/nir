@@ -43,6 +43,8 @@ pub struct TextField {
   selecting: bool,
   /// Whether dots are drawn in place of the text.
   hidden: bool,
+  /// Shown while there is no text.
+  placeholder: SharedString,
 }
 
 /// Drawn for each character of a hidden text.
@@ -96,7 +98,14 @@ impl TextField {
       layout: None,
       selecting: false,
       hidden: false,
+      placeholder: SharedString::default(),
     }
+  }
+
+  /// What the field shows while it is empty: what to type in it.
+  pub fn placeholder(mut self, placeholder: impl Into<SharedString>) -> Self {
+    self.placeholder = placeholder.into();
+    self
   }
 
   /// Draws dots in place of the text, which can't be copied out: for passwords.
@@ -414,7 +423,17 @@ impl Render for TextField {
       },
     )
     .size_full();
+    let placeholder = self.buffer.text().is_empty().then(|| {
+      div()
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .text_color(Colors::active(cx).text_muted)
+        .child(div().truncate().child(self.placeholder.clone()))
+    });
     div()
+      .relative()
       .track_focus(&self.focus)
       .on_key_down(cx.listener(Self::on_key_down))
       .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
@@ -422,6 +441,7 @@ impl Render for TextField {
       .size_full()
       .overflow_hidden()
       .cursor_text()
+      .children(placeholder)
       .child(field)
   }
 }
