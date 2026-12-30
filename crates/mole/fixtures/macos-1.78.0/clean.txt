@@ -1,0 +1,36 @@
+
+Clean Your Mac
+
+Dry Run Mode, Preview only, no deletions
+
+◎ System caches need sudo, run sudo -v && mo clean --dry-run for full preview
+
+⚙ Apple Silicon | Free space: 94.60GB
+⚙ Whitelist: 29 core patterns active
+
+➤ User essentials
+  ○ User app cache · 10 items, 54.7MB dry
+  ○ User app logs · 38 items, 9.5MB dry
+  ◎ Trash · skipped, grant Full Disk Access to your terminal
+
+➤ Browsers
+  ✓ Nothing to clean
+
+➤ Developer tools
+  ○ npm cache · would clean
+  ⊙ Rust toolchains · 2 · 1.100.0 besides stable · ~/.rustup/toolchains
+  ○ Flutter build cache · app · 95.5MB dry
+
+➤ Large files
+  ⊙ Android emulators · 4.33GB · updated 2026-11-09 · ~/.android/avd
+  Kept for you to review · mo analyze <path>
+
+➤ Project artifacts
+  ⊙ Build artifacts · 7 dirs, 61.5MB+ · mo purge
+
+
+======================================================================
+Dry run complete - no changes made
+Potential space: 643.5MB · 125 items
+Detailed file list: /Users/me/.config/mole/clean-list.txt
+======================================================================

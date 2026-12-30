@@ -1,0 +1,4 @@
+[
+  {"name": "Mail Lite", "bundle_id": "com.example.mail", "source": "Homebrew", "uninstall_name": "mail-lite", "path": "/Applications/Mail Lite.app", "size": "12.0MB"},
+  {"name": "Notes Plus", "bundle_id": "com.example.notes", "source": "App", "uninstall_name": "Notes Plus", "path": "/Applications/Notes Plus.app", "size": "4.5MB"}
+]

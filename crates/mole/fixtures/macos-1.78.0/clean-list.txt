@@ -1,0 +1,14 @@
+# Mole Cleanup Preview - 2026-12-30 09:03:11
+#
+# How to protect files:
+#   /Users/*/Library/Caches/com.example.app
+#
+
+
+=== User essentials ===
+/Users/me/Library/Caches/GeoServices  # 53.8MB
+/Users/me/Library/Caches/GeoServices/Resources  # 53.1MB, counted under /Users/me/Library/Caches/GeoServices
+/Users/me/Library/Logs/Odd  # name  # 12KB, 3 items
+
+=== Developer tools ===
+/Users/me/.npm/_logs  # size unknown

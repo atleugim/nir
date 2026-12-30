@@ -1,0 +1,12 @@
+○ DRY RUN MODE, No project artifacts will be removed
+
+Purge Project Artifacts
+
+✓ [DRY RUN] ~/Developer/shop/ios/Pods, 580.9MB
+✓ [DRY RUN] ~/Developer/shop/web/.next, 272.0MB
+✓ [DRY RUN] ~/Developer/a, b/dist, 172KB
+
+======================================================================
+Dry run complete - no changes made
+Would free approximately: 853.1MB | Items: 3 | Free: 94.66GB
+======================================================================

@@ -1,0 +1,18 @@
+○ DRY RUN MODE, No app files or settings will be modified
+
+◎ Matched 1 app(s):
+1. Notes Plus      4.5MB  |  Last: 5m ago
+
+
+Files to be removed:
+◎ Notes Plus · 4.5MB
+  ✓ /Applications/Notes Plus.app · 4.5MB
+
+Personal data to remove:
+  ✓ ~/Library/Containers/com.example.notes
+  ✓ ~/Library/Application Scripts/com.example.notes
+
+Personal data kept:
+  ☞ ~/Documents/Notes Plus
+
+Dry run complete; the list above is the plan and no apps were removed.
