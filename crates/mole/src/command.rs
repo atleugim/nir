@@ -63,6 +63,17 @@ impl Cancel {
     Ok(child)
   }
 
+  /// Stops a program given up on, if it still runs, without counting it as cancelled. Returns
+  /// whether there was one, which is then forgotten and has to be reaped.
+  #[cfg(unix)]
+  pub(crate) fn give_up(&self) -> bool {
+    let pid = self.0.lock().unwrap().pid.take();
+    if let Some(pid) = pid {
+      terminate(pid);
+    }
+    pid.is_some()
+  }
+
   /// Forgets a process about to be reaped, whose id the system may give to another one.
   pub(crate) fn finished(&self) {
     self.0.lock().unwrap().pid = None;

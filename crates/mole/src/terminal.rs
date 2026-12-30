@@ -32,7 +32,6 @@ pub(crate) struct Terminal {
   output: Receiver<Vec<u8>>,
   written: Vec<u8>,
   cancel: Cancel,
-  // Closing it hangs up on `mo`.
   _master: Box<dyn MasterPty + Send>,
 }
 
@@ -143,5 +142,24 @@ impl Terminal {
   pub(crate) fn finish(mut self) -> Result<bool, Error> {
     self.cancel.finished();
     Ok(self.child.wait().map_err(io)?.success())
+  }
+}
+
+/// A `mo` left at a question could still be answered by a key already sent, so none outlives this.
+impl Drop for Terminal {
+  fn drop(&mut self) {
+    if !self.cancel.give_up() {
+      return;
+    }
+    for _ in 0..20 {
+      if !matches!(self.child.try_wait(), Ok(None)) {
+        return;
+      }
+      std::thread::sleep(Duration::from_millis(100));
+    }
+    // It did not stop when asked to.
+    if self.child.kill().is_ok() {
+      let _ = self.child.wait();
+    }
   }
 }

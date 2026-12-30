@@ -23,7 +23,7 @@ pub struct App {
   pub source: String,
 }
 
-/// What Mole would remove, and what it would leave. Two are equal only when both would do the same.
+/// What Mole would remove, and what it would leave.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Plan {
   /// The app and what only it uses.
@@ -44,25 +44,33 @@ pub struct Plan {
   pub open: bool,
 }
 
-/// What happens to the person's data in an app that goes.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum Data {
-  /// Goes when it is kept under the app's own identifier. Data another app may share stays.
-  #[default]
-  Own,
-  Keep,
-  /// Goes, all that Mole found.
-  All,
-}
+impl Plan {
+  /// The person's data, with whether it goes. Mole takes a choice for each.
+  pub fn personal(&self) -> impl Iterator<Item = (&Path, bool)> {
+    let going = self.data.iter().map(|path| (path.as_path(), true));
+    going.chain(self.kept.iter().map(|path| (path.as_path(), false)))
+  }
 
-impl Data {
-  #[cfg(unix)]
-  fn flag(self) -> Option<&'static str> {
-    match self {
-      Self::Own => None,
-      Self::Keep => Some("--keep-data"),
-      Self::All => Some("--with-data"),
+  /// This plan with the data that `goes` says removed, and the rest of it kept.
+  pub fn choose(&self, goes: impl Fn(&Path) -> bool) -> Self {
+    let all = || self.personal().map(|(path, _)| path.to_path_buf());
+    Self {
+      data: all().filter(|path| goes(path)).collect(),
+      kept: all().filter(|path| !goes(path)).collect(),
+      ..self.clone()
     }
+  }
+
+  /// Whether both would do the same, in any order.
+  #[cfg(unix)]
+  fn matches(&self, other: &Self) -> bool {
+    let sorted = |plan: &Self| {
+      let mut plan = plan.clone();
+      plan.data.sort();
+      plan.kept.sort();
+      plan
+    };
+    sorted(self) == sorted(other)
   }
 }
 
@@ -71,11 +79,10 @@ pub fn list(mole: &Mole) -> Result<Vec<App>, Error> {
   serde_json::from_str(&output).map_err(|_| Error::Unreadable("the list of apps"))
 }
 
-/// An app to remove, and how.
+/// An app to remove.
 #[derive(Debug, Clone, Copy)]
 pub struct Target<'a> {
   pub app: &'a App,
-  pub data: Data,
   /// The person's home folder, which Mole writes as `~`.
   pub home: &'a Path,
 }
@@ -100,7 +107,8 @@ pub fn plan(mole: &Mole, target: Target, cancel: &Cancel) -> Result<Plan, Error>
   Ok(plan)
 }
 
-/// Removes the app and what goes with it, to the Trash unless [`Plan::homebrew`], as long as Mole's plan is still `shown`.
+/// Removes the app and what goes with it, to the Trash unless [`Plan::homebrew`], as long as Mole's
+/// plan is still `shown`, which may be [`Plan::choose`] of the one [`plan`] gave.
 ///
 /// `password` is called when an administrator has to allow it, with whether the last one was
 /// wrong; without an answer the run stops. `on_step` gets what Mole is doing. Returns what Mole
@@ -114,8 +122,13 @@ pub fn remove(
   mut password: impl FnMut(bool) -> Option<String>,
   mut on_step: impl FnMut(&str),
 ) -> Result<Vec<String>, Error> {
-  let (mut terminal, plan) = ask(mole, target, false, cancel)?;
-  if plan != *shown {
+  let (mut terminal, mut plan) = ask(mole, target, false, cancel)?;
+  let goes = |path: &Path| shown.data.iter().any(|data| data == path);
+  if !plan.matches(shown) && plan.choose(goes).matches(shown) {
+    choose(&mut terminal, plan.personal().count(), goes, target.home)?;
+    plan = parse_plan(&question(&mut terminal, cancel)?, target.home)?;
+  }
+  if !plan.matches(shown) {
     answer(&mut terminal, b"q")?;
     while terminal.read(SOON) != Heard::End {}
     terminal.finish()?;
@@ -159,7 +172,7 @@ fn ask(
   dry_run: bool,
   cancel: &Cancel,
 ) -> Result<(Terminal, Plan), Error> {
-  let Target { app, data, home } = target;
+  let Target { app, home } = target;
   let path = app
     .path
     .to_str()
@@ -167,26 +180,11 @@ fn ask(
     .ok_or(Error::Unreadable("the app's path"))?;
   let mut args = vec!["uninstall"];
   args.extend(dry_run.then_some("--dry-run"));
-  args.extend(data.flag());
   args.push(path);
   // Set here, so that a value in nir's own environment can't turn the Trash off.
   let env = [("SUDO_PROMPT", PASSWORD), ("MOLE_DELETE_MODE", "trash")];
   let mut terminal = Terminal::open(mole, &args, &env, cancel)?;
-  let output = loop {
-    let end = terminal.read(SOON) == Heard::End;
-    let output = terminal.since(0);
-    if output.trim_end().ends_with(QUESTION) {
-      break output;
-    }
-    if end {
-      terminal.finish()?;
-      return Err(if cancel.is_cancelled() {
-        Error::Failed("stopped".into())
-      } else {
-        Error::Failed(last_line(&output))
-      });
-    }
-  };
+  let output = question(&mut terminal, cancel)?;
   let plan = parse_plan(&output, home).and_then(|plan| {
     if plan.files.contains(&app.path) {
       Ok(plan)
@@ -203,6 +201,121 @@ fn ask(
       Err(error)
     }
   }
+}
+
+/// Reads up to Mole's question, and returns all that was written.
+#[cfg(unix)]
+fn question(terminal: &mut Terminal, cancel: &Cancel) -> Result<String, Error> {
+  let start = terminal.mark();
+  loop {
+    let end = terminal.read(SOON) == Heard::End;
+    if terminal.since(start).trim_end().ends_with(QUESTION) {
+      return Ok(terminal.since(0));
+    }
+    if end {
+      return Err(Error::Failed(if cancel.is_cancelled() {
+        "stopped".into()
+      } else {
+        last_line(&terminal.since(0))
+      }));
+    }
+  }
+}
+
+/// Goes through Mole's own list of the person's data, which has `count` rows, and leaves marked
+/// what `goes`. Mole then asks again under a new plan, which tells whether it worked.
+#[cfg(unix)]
+fn choose(
+  terminal: &mut Terminal,
+  count: usize,
+  goes: impl Fn(&Path) -> bool,
+  home: &Path,
+) -> Result<(), Error> {
+  let start = terminal.mark();
+  answer(terminal, b"d")?;
+  let mut row = wait_for_row(terminal, start, home, |_| true).ok_or(LOST)?;
+  for left in (0..count).rev() {
+    let marked = goes(&row.path);
+    if row.marked != marked {
+      row = press(terminal, b" ", home, |new| {
+        new.path == row.path && new.marked == marked
+      })?;
+    }
+    if left > 0 {
+      row = press(terminal, b"j", home, |new| new.path != row.path)?;
+    }
+  }
+  // Only once: a second one could answer the question that comes next, before the plan is checked.
+  let end = terminal.mark();
+  terminal.send(b"\r")?;
+  for _ in 0..10 {
+    if terminal.mark() > end {
+      return Ok(());
+    }
+    terminal.read(SOON);
+  }
+  Err(LOST)
+}
+
+#[cfg(unix)]
+const LOST: Error = Error::Unreadable("its list of your data");
+
+/// The row Mole's list is on.
+#[cfg(unix)]
+struct Row {
+  path: PathBuf,
+  marked: bool,
+}
+
+/// Presses a key in Mole's list until the row it is on is as `expected`.
+#[cfg(unix)]
+fn press(
+  terminal: &mut Terminal,
+  key: &[u8],
+  home: &Path,
+  expected: impl Fn(&Row) -> bool,
+) -> Result<Row, Error> {
+  for _ in 0..3 {
+    let start = terminal.mark();
+    terminal.send(key)?;
+    if let Some(row) = wait_for_row(terminal, start, home, &expected) {
+      return Ok(row);
+    }
+  }
+  Err(LOST)
+}
+
+/// Waits for the row Mole's list is on, as drawn after `start`, to be as `expected`.
+#[cfg(unix)]
+fn wait_for_row(
+  terminal: &mut Terminal,
+  start: usize,
+  home: &Path,
+  expected: impl Fn(&Row) -> bool,
+) -> Option<Row> {
+  let since = std::time::Instant::now();
+  while since.elapsed() < Duration::from_secs(4) {
+    if terminal.read(SOON) == Heard::End {
+      return None;
+    }
+    let text = terminal.since(start);
+    // A row still being written has no end of line yet.
+    let (whole, _) = text.rsplit_once('\n').unwrap_or_default();
+    let row = whole.lines().rev().find_map(|line| {
+      let (mark, path) = line.trim().strip_prefix("➤ ")?.split_once(' ')?;
+      let marked = match mark {
+        "●" => true,
+        "○" => false,
+        _ => return None,
+      };
+      let path = from_home(path.trim(), home)?;
+      Some(Row { path, marked })
+    });
+    if let Some(row) = row.filter(&expected) {
+      return Some(row);
+    }
+  }
+  None
 }
 
 /// Answers Mole's question. Mole throws away what was typed before it reads, so a key that gets no
@@ -243,26 +356,24 @@ pub fn remove(
 /// What Mole said about a finished run, or why it failed.
 #[cfg_attr(not(unix), allow(dead_code))]
 fn result(output: &str, ended_well: bool) -> Result<Vec<String>, Error> {
-  let summary = |title| output.rsplit_once(title).map(|(_, summary)| summary);
-  let lines = |summary: &str| -> Vec<String> {
-    summary
-      .lines()
-      .map(|line| line.trim_start_matches(|char: char| !char.is_alphanumeric()))
-      .map(|line| line.trim_end().to_owned())
-      .filter(|line| !line.is_empty())
-      .collect()
-  };
-  if let Some(summary) = summary("Uninstall incomplete") {
+  if let Some((_, summary)) = output.rsplit_once("Uninstall incomplete") {
     return Err(Error::Failed(lines(summary).join(". ")));
   }
-  match summary("Uninstall complete") {
-    Some(summary) if ended_well => {
+  match output.rsplit_once("Uninstall complete") {
+    Some((before, summary)) if ended_well => {
+      // What Mole left behind after all is told as it goes, not in its summary.
+      let left: String = before
+        .split_inclusive('\n')
+        .filter(|line| line.trim_start().starts_with("◎ "))
+        .collect();
+      let left = lines(&left);
       let lines = lines(summary);
       if lines.iter().any(|line| line.starts_with("Removed 1 app")) {
         Ok(
           lines
             .into_iter()
             .filter(|line| !line.starts_with("Removed 1 app"))
+            .chain(left)
             .collect(),
         )
       } else {
@@ -271,6 +382,17 @@ fn result(output: &str, ended_well: bool) -> Result<Vec<String>, Error> {
     }
     _ => Err(Error::Failed(last_line(output))),
   }
+}
+
+/// The lines that say something, without the marks before them.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn lines(text: &str) -> Vec<String> {
+  text
+    .lines()
+    .map(|line| line.trim_start_matches(|char: char| !char.is_alphanumeric()))
+    .map(|line| line.trim_end().to_owned())
+    .filter(|line| !line.is_empty())
+    .collect()
 }
 
 /// The last line that says something.
@@ -433,6 +555,14 @@ mod tests {
     let done = "====\nUninstall complete\nRemoved 1 app · 5MB: Notes\n☞ Kept 1 path\n====\n";
     assert_eq!(result(done, true), Ok(vec!["Kept 1 path".to_owned()]));
     assert!(result(done, false).is_err());
+    let left = format!("✓ Notes\n  ◎ Kept (app may be active): ~/Library/Caches/notes\n{done}");
+    assert_eq!(
+      result(&left, true),
+      Ok(vec![
+        "Kept 1 path".to_owned(),
+        "Kept (app may be active): ~/Library/Caches/notes".to_owned(),
+      ])
+    );
     assert!(
       result(
         "Uninstall complete\nNo applications were uninstalled.\n",
@@ -476,8 +606,30 @@ echo "$MOLE_DELETE_MODE $*" >> "$dir/calls"
 [ -t 0 ] || exit 9
 printf '\n\033[1mFiles to be removed:\033[0m\n◎ Fake · 1KB\n  ✓ /Applications/Fake.app · 1KB\n'
 [ -f "$dir/extra" ] && printf '  ✓ /Applications/Extra\n'
-printf '\n➤ Remove 1 app, 1KB  \033[32mEnter\033[0m confirm, ESC cancel: '
-IFS= read -r -s -n1 key || exit 3
+names=(one two three); on=(1 0 1); at=0
+row() {
+  local arrow=' ' box='○'
+  [ "$1" = "$at" ] && arrow='➤'; [ "${on[$1]}" = 1 ] && box='●'
+  printf '\r\033[2K\033[36m%s %s ~/%s\033[0m\n' "$arrow" "$box" "${names[$1]}"
+}
+while :; do
+  printf '\nPersonal data to remove, press D to choose:\n'
+  for i in 0 1 2; do [ "${on[$i]}" = 1 ] && printf '  ✓ ~/%s · 4KB\n' "${names[$i]}"; done
+  printf '\nPersonal data kept:\n'
+  for i in 0 1 2; do [ "${on[$i]}" = 0 ] && printf '  ⊙ ~/%s\n' "${names[$i]}"; done
+  printf '\n➤ Remove 1 app, 1KB  \033[32mEnter\033[0m confirm, ESC cancel: '
+  IFS= read -r -s -n1 key || exit 3
+  [ "$key" = d ] || break
+  for i in 0 1 2; do row $i; done
+  while IFS= read -r -s -n1 key; do
+    case "$key" in
+      j) [ $at -lt 2 ] && { at=$((at + 1)); row $((at - 1)); row $at; } ;;
+      ' ') [ -f "$dir/stuck" ] || on[$at]=$((1 - on[$at])); row $at ;;
+      '') break ;;
+    esac
+  done
+  printf '\033[2J\nFiles to be removed:\n◎ Fake · 1KB\n  ✓ /Applications/Fake.app · 1KB\n'
+done
 echo
 [ -z "$key" ] || exit 0
 [ "$1" = uninstall ] && [ "$2" = --dry-run ] && exit 4
@@ -489,7 +641,7 @@ while :; do
   echo "Sorry, try again."
 done
 printf '⠖ Uninstalling Fake...\r'
-touch "$dir/removed"
+echo "${on[*]}" > "$dir/removed"
 ( sleep 1; touch "$dir/tidied" ) > /dev/null 2>&1 < /dev/null &
 disown
 printf '\n====\nUninstall complete\nRemoved 1 app · 1KB: Fake\n====\n'
@@ -509,16 +661,15 @@ printf '\n====\nUninstall complete\nRemoved 1 app · 1KB: Fake\n====\n'
         }
       }
 
-      fn target(&self, data: Data) -> Target<'_> {
+      fn target(&self) -> Target<'_> {
         Target {
           app: &self.app,
-          data,
           home: Path::new(HOME),
         }
       }
 
       fn plan(&self) -> Plan {
-        plan(&self.mole, self.target(Data::Own), &Cancel::default()).expect("a plan")
+        plan(&self.mole, self.target(), &Cancel::default()).expect("a plan")
       }
 
       fn remove(
@@ -528,7 +679,7 @@ printf '\n====\nUninstall complete\nRemoved 1 app · 1KB: Fake\n====\n'
       ) -> Result<Vec<String>, Error> {
         remove(
           &self.mole,
-          self.target(Data::Keep),
+          self.target(),
           shown,
           &Cancel::default(),
           password,
@@ -569,8 +720,38 @@ printf '\n====\nUninstall complete\nRemoved 1 app · 1KB: Fake\n====\n'
       assert_eq!(
         calls,
         "trash uninstall --dry-run /Applications/Fake.app\n\
-         trash uninstall --keep-data /Applications/Fake.app\n"
+         trash uninstall /Applications/Fake.app\n"
       );
+    }
+
+    #[test]
+    fn only_the_data_chosen_goes() {
+      let fake = Fake::new("chosen");
+      let plan = fake.plan();
+      let home = Path::new(HOME);
+      assert_eq!(plan.data, [home.join("one"), home.join("three")]);
+      let shown = plan.choose(|path| !path.ends_with("one"));
+      let result = fake.remove(&shown, |_| Some("right".into()));
+      assert_eq!(result, Ok(Vec::new()));
+      let marks = std::fs::read_to_string(fake.dir.join("removed")).expect("it was removed");
+      assert_eq!(marks, "0 1 1\n");
+    }
+
+    #[test]
+    fn a_choice_mole_does_not_take_removes_nothing() {
+      let fake = Fake::new("stuck");
+      std::fs::write(fake.dir.join("stuck"), "").expect("the list stops working");
+      let shown = fake.plan().choose(|_| false);
+      let result = fake.remove(&shown, |_| panic!("it went on"));
+      assert_eq!(result, Err(LOST));
+      assert!(!fake.removed());
+      // Nor is it left at a question.
+      let running = std::process::Command::new("/usr/bin/pgrep")
+        .arg("-f")
+        .arg(fake.mole.program())
+        .status()
+        .expect("pgrep runs");
+      assert!(!running.success());
     }
 
     #[test]

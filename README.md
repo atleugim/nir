@@ -8,8 +8,8 @@ nir is in early development and only runs on macOS for now. Windows is planned.
 
 - **Clean:** preview and remove caches, logs and leftovers.
 - **Optimize:** preview and run system maintenance tasks.
-- **Uninstall:** see what an app leaves behind, and move it all to the Trash. Homebrew deletes the
-  apps it installed for good.
+- **Uninstall:** see what an app leaves behind, choose which of your data goes, and move it to the
+  Trash. Homebrew deletes the apps it installed for good.
 - **Projects:** move dependencies and build output to the Trash.
 
 Nothing is removed without a preview and a confirmation. Clean removes files permanently, and can

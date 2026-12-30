@@ -1,6 +1,7 @@
 //! Uninstalling: the installed apps, and what goes with the one picked.
 
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
 use gpui::{
@@ -8,31 +9,23 @@ use gpui::{
   Task, Window, div, prelude::*, px,
 };
 use mole::command::{Cancel, Mole};
-use mole::uninstall::{self, App, Data, Plan, Target};
+use mole::uninstall::{self, App, Plan, Target};
 use ui::button::{Button, ButtonVariant};
 use ui::card::banner;
+use ui::checkbox::{Mark, checkbox};
 use ui::colors::Colors;
 use ui::row::{RowSize, list_row};
-use ui::select::{Select, SelectOption};
 use ui::text::{group_label, heading, note, warning};
 use ui::text_field::{FieldEvent, TextField, TextFieldColors, field_frame};
-use ui::tokens::{CONTROL_HEIGHT, ControlSize};
+use ui::tokens::{CONTROL_HEIGHT, ControlSize, RADIUS_SM};
 
 use crate::job;
 use crate::page::{self, Load, confirm, message, page, scroll, short_path};
 
 const LIST_WIDTH: f32 = 280.0;
-const DATA_WIDTH: f32 = 260.0;
 const PASSWORD_WIDTH: f32 = 220.0;
 /// How what is about to be replaced, or can't be used now, is drawn.
 const BUSY_OPACITY: f32 = 0.5;
-
-/// What can happen to the data in the app, in the order the choices are shown.
-const DATA: [(Data, &str); 3] = [
-  (Data::Own, "Remove data only this app uses"),
-  (Data::Keep, "Keep all data"),
-  (Data::All, "Remove all data"),
-];
 
 /// What a removal tells the screen while it runs.
 enum Event {
@@ -67,10 +60,10 @@ pub(crate) struct Uninstall {
   /// Why the last scan failed, when there is an earlier list to keep showing.
   scan_problem: Option<SharedString>,
   picked: Option<App>,
-  data: Data,
+  /// What Mole would do by itself. [`Uninstall::chosen`] has what the person chose.
   plan: Load<Plan>,
-  /// The last plan of the app picked, which stays on screen, dimmed, while another is made.
-  last_plan: Option<Plan>,
+  /// Whether each of the person's files in the app picked goes. It starts as Mole has it.
+  goes: HashMap<PathBuf, bool>,
   asking: bool,
   removal: Option<Removal>,
   /// How the last removal ended.
@@ -106,9 +99,8 @@ impl Uninstall {
       apps: Load::Idle,
       scan_problem: None,
       picked: None,
-      data: Data::default(),
       plan: Load::Idle,
-      last_plan: None,
+      goes: HashMap::new(),
       asking: false,
       removal: None,
       result: None,
@@ -167,19 +159,28 @@ impl Uninstall {
     if self.removal.is_some() {
       return;
     }
-    self.data = Data::default();
     self.result = None;
     self.picked = Some(app);
     self.plan = Load::Idle;
-    self.last_plan = None;
+    self.goes.clear();
     self.look(cx);
   }
 
-  fn choose_data(&mut self, data: Data, cx: &mut Context<Self>) {
-    if self.removal.is_none() && self.data != data {
-      self.data = data;
-      self.look(cx);
+  /// The plan on screen, with the person's choices.
+  fn chosen(&self) -> Option<Plan> {
+    let goes = |path: &Path| self.goes.get(path).copied().unwrap_or_default();
+    self.plan.ready().map(|plan| plan.choose(goes))
+  }
+
+  /// Marks files of the person to go, or to stay.
+  fn mark(&mut self, paths: Vec<PathBuf>, goes: bool, cx: &mut Context<Self>) {
+    if self.removal.is_some() {
+      return;
     }
+    // What was asked about no longer matches what is marked.
+    self.asking = false;
+    self.goes.extend(paths.into_iter().map(|path| (path, goes)));
+    cx.notify();
   }
 
   /// Asks what removing the app picked would do.
@@ -190,14 +191,11 @@ impl Uninstall {
     self.cancel.cancel();
     self.cancel = Cancel::default();
     self.asking = false;
-    if let Load::Ready(plan) = std::mem::replace(&mut self.plan, Load::Loading) {
-      self.last_plan = Some(plan);
-    }
-    let (mole, cancel, data) = (self.mole.clone(), self.cancel.clone(), self.data);
+    self.plan = Load::Loading;
+    let (mole, cancel) = (self.mole.clone(), self.cancel.clone());
     let plan = cx.background_executor().spawn(async move {
       let target = Target {
         app: &app,
-        data,
         home: &page::home(),
       };
       uninstall::plan(&mole, target, &cancel)
@@ -206,6 +204,12 @@ impl Uninstall {
       let plan = plan.await;
       let _ = this.update(cx, |this, cx| {
         this.plan = Load::from_result(plan);
+        if let Load::Ready(plan) = &this.plan {
+          for (path, goes) in plan.personal() {
+            // A choice made before the plan was read again still holds.
+            this.goes.entry(path.to_path_buf()).or_insert(goes);
+          }
+        }
         cx.notify();
       });
     }));
@@ -214,7 +218,7 @@ impl Uninstall {
 
   /// Removes the app picked, as the plan on screen says.
   fn remove(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-    let (Some(app), Some(plan)) = (self.picked.clone(), self.plan.ready().cloned()) else {
+    let (Some(app), Some(plan)) = (self.picked.clone(), self.chosen()) else {
       return;
     };
     if !self.asking || self.removal.is_some() {
@@ -228,14 +232,13 @@ impl Uninstall {
     let homebrew = plan.homebrew;
     let (events, incoming) = async_channel::unbounded();
     let run = {
-      let (mole, app, data, cancel) = (self.mole.clone(), app.clone(), self.data, cancel.clone());
+      let (mole, app, cancel) = (self.mole.clone(), app.clone(), cancel.clone());
       cx.background_executor().spawn(async move {
         let mut last = String::new();
         uninstall::remove(
           &mole,
           Target {
             app: &app,
-            data,
             home: &page::home(),
           },
           &plan,
@@ -446,63 +449,33 @@ impl Uninstall {
     };
     let idle = self.removal.is_none();
     let ready = self.plan.ready();
-    let selected = DATA.iter().position(|(data, _)| *data == self.data);
-    let this = cx.entity().downgrade();
-    let updating = self.plan.is_loading() && self.last_plan.is_some();
-    let data = idle.then(|| {
-      let select = Select::new(
-        "data",
-        DATA
-          .iter()
-          .map(|(_, label)| SelectOption::new(*label))
-          .collect(),
-        selected,
-        px(DATA_WIDTH),
-        move |ix, _, cx| {
-          let _ = this.update(cx, |this, cx| this.choose_data(DATA[ix].0, cx));
-        },
-      );
-      div()
-        .flex_none()
-        .flex()
-        .items_center()
-        .gap_3()
-        .child(select)
-        .children(updating.then(|| note("Updating…", colors)))
-    });
     let action = if !idle {
       Some(
         Button::new("stop", "Stop", ButtonVariant::Secondary)
           .on_click(cx.listener(|this, _, _, cx| this.stop(cx))),
       )
-      .map(|button| div().child(button))
-    } else if (ready.is_some() || updating) && !self.asking && !job::is_running(cx) {
-      let button = Button::new("uninstall", "Uninstall…", ButtonVariant::Primary);
-      // It keeps its place while the plan is updated, but does nothing.
-      Some(if updating {
-        div().opacity(BUSY_OPACITY).child(button)
-      } else {
-        div().child(button.on_click(cx.listener(|this, _, _, cx| {
-          this.asking = true;
-          this.result = None;
-          cx.notify();
-        })))
-      })
+    } else if ready.is_some() && !self.asking && !job::is_running(cx) {
+      Some(
+        Button::new("uninstall", "Uninstall…", ButtonVariant::Primary).on_click(cx.listener(
+          |this, _, _, cx| {
+            this.asking = true;
+            this.result = None;
+            cx.notify();
+          },
+        )),
+      )
     } else {
       None
     };
     let question = ready.filter(|_| self.asking).map(|plan| {
       let mut text = if plan.homebrew {
         format!(
-          "Homebrew deletes {} for good: you can't get it back from the Trash. Its other files \
-           listed to remove go to the Trash.",
+          "Homebrew deletes {} for good: you can't get it back from the Trash. The other files \
+           marked go to the Trash.",
           app.name
         )
       } else {
-        format!(
-          "{} and everything listed to remove go to the Trash.",
-          app.name
-        )
+        format!("{} and everything marked go to the Trash.", app.name)
       };
       if plan.open {
         text.push_str(" The app is open and will be closed: save your work in it first.");
@@ -522,15 +495,12 @@ impl Uninstall {
       .removal
       .as_ref()
       .map(|removal| Self::progress(removal, colors, window, cx));
-    let plan = match (&self.plan, &self.last_plan) {
-      (Load::Loading, Some(plan)) => Self::listing(plan, colors)
-        .opacity(BUSY_OPACITY)
-        .into_any_element(),
-      (Load::Idle | Load::Loading, _) => {
+    let plan = match &self.plan {
+      Load::Idle | Load::Loading => {
         message("Checking what this app leaves behind…", colors).into_any_element()
       }
-      (Load::Failed(problem), _) => banner(problem.clone(), colors).into_any_element(),
-      (Load::Ready(plan), _) => Self::listing(plan, colors).into_any_element(),
+      Load::Failed(problem) => banner(problem.clone(), colors).into_any_element(),
+      Load::Ready(plan) => self.listing(plan, colors, cx).into_any_element(),
     };
     div()
       .flex_1()
@@ -551,7 +521,6 @@ impl Uninstall {
           .child(heading(app.name.clone()).min_w_0().truncate())
           .children(action),
       )
-      .children(data)
       .children(result)
       .children(question)
       .children(progress)
@@ -559,18 +528,61 @@ impl Uninstall {
       .into_any_element()
   }
 
-  fn listing(plan: &Plan, colors: Colors) -> Stateful<Div> {
-    let paths = |name: &'static str, paths: &[PathBuf]| {
+  fn listing(&self, plan: &Plan, colors: Colors, cx: &mut Context<Self>) -> Stateful<Div> {
+    let group = |name: &'static str| {
+      div()
+        .flex_none()
+        .flex()
+        .flex_col()
+        .child(group_label(name, colors).pb_1())
+    };
+    let fixed = |name: &'static str, paths: &[PathBuf], goes: bool| {
       (!paths.is_empty()).then(|| {
-        div()
-          .flex_none()
-          .flex()
-          .flex_col()
-          .gap_1()
-          .child(group_label(name, colors))
-          .children(paths.iter().map(|path| note(short_path(path), colors)))
+        group(name).children(paths.iter().map(|path| {
+          file_row(goes, short_path(path), colors)
+            .opacity(BUSY_OPACITY)
+            .into_any_element()
+        }))
       })
     };
+    let marked = |path: &Path| self.goes.get(path).copied().unwrap_or_default();
+    let personal: Vec<PathBuf> = plan
+      .personal()
+      .map(|(path, _)| path.to_path_buf())
+      .collect();
+    let locked = self.removal.is_some();
+    let row = |id: usize, paths: Vec<PathBuf>, label: String, cx: &mut Context<Self>| {
+      let mark = Mark::of_all(paths.iter().map(|path| marked(path)));
+      // With only some marked, a click marks the rest.
+      let goes = mark != Mark::On;
+      let row = file_row(mark, label, colors).id(("data", id));
+      if locked {
+        row.opacity(BUSY_OPACITY)
+      } else {
+        row
+          .cursor_pointer()
+          .hover(|row| row.bg(colors.surface_hover))
+          .on_click(cx.listener(move |this, _, _, cx| this.mark(paths.clone(), goes, cx)))
+      }
+    };
+    let data = (!personal.is_empty()).then(|| {
+      let all = (personal.len() > 1).then(|| row(0, personal.clone(), "All of it".into(), cx));
+      let rows: Vec<_> = personal
+        .iter()
+        .enumerate()
+        .map(|(ix, path)| row(ix + 1, vec![path.clone()], short_path(path), cx))
+        .collect();
+      group("Your data in the app")
+        .children((!plan.kept.is_empty()).then(|| {
+          note(
+            "What starts unmarked may belong to other apps too, or hold things you'd miss.",
+            colors,
+          )
+          .pb_1()
+        }))
+        .children(all)
+        .children(rows)
+    });
     scroll("plan")
       .children(
         plan
@@ -578,15 +590,32 @@ impl Uninstall {
           .iter()
           .map(|text| warning(text.clone(), colors).flex_none()),
       )
-      .children(paths("To remove", &plan.files))
-      .children(paths("To remove from the system", &plan.system))
-      .children(paths("To remove: your data in the app", &plan.data))
-      .children(paths("To keep: your data", &plan.kept))
-      .children(paths(
-        "To keep: system files mo never removes",
+      .children(fixed("Goes with the app", &plan.files, true))
+      .children(fixed(
+        "Goes with the app, from the system",
+        &plan.system,
+        true,
+      ))
+      .children(data)
+      .children(fixed(
+        "Stays: system files mo never removes",
         &plan.kept_system,
+        false,
       ))
   }
+}
+
+/// A file with its mark. The path wraps: all of it has to be seen before it goes.
+fn file_row(mark: impl Into<Mark>, label: String, colors: Colors) -> Div {
+  div()
+    .flex()
+    .items_center()
+    .gap_2()
+    .px_2()
+    .py_1()
+    .rounded(px(RADIUS_SM))
+    .child(checkbox(mark, colors))
+    .child(note(label, colors).flex_1().min_w_0())
 }
 
 impl Render for Uninstall {
