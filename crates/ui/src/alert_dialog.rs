@@ -40,7 +40,8 @@ pub fn over_window(layer: Stateful<Div>) -> impl IntoElement {
   deferred(anchored().position(point(px(0.0), px(0.0))).child(layer)).with_priority(PRIORITY)
 }
 
-/// The card of a dialog: its title, what the caller adds, and its buttons at the end.
+/// The card of a dialog: its title, what the caller adds, and its buttons at the end. In a window too
+/// short for it, what the caller adds scrolls and the buttons stay in view.
 pub fn dialog_card(
   title: impl Into<SharedString>,
   content: Vec<AnyElement>,
@@ -50,6 +51,7 @@ pub fn dialog_card(
   div()
     .w(px(WIDTH))
     .max_w_full()
+    .max_h_full()
     .flex()
     .flex_col()
     .gap_4()
@@ -63,12 +65,34 @@ pub fn dialog_card(
     .text_size(px(TEXT_BASE))
     .child(
       div()
+        .flex_none()
         .text_size(px(TEXT_LG))
         .font_weight(FontWeight::SEMIBOLD)
         .child(title.into()),
     )
-    .children(content)
-    .child(div().flex().justify_end().gap_2().pt_2().children(buttons))
+    .child(
+      div()
+        .id("content")
+        .min_h_0()
+        .overflow_y_scroll()
+        .flex()
+        .flex_col()
+        .gap_4()
+        .children(
+          content
+            .into_iter()
+            .map(|part| div().flex_none().child(part)),
+        ),
+    )
+    .child(
+      div()
+        .flex_none()
+        .flex()
+        .justify_end()
+        .gap_2()
+        .pt_2()
+        .children(buttons),
+    )
 }
 
 type ClickHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;

@@ -17,6 +17,7 @@ pub mod uninstall;
 pub mod whitelist;
 
 use std::fmt;
+use std::path::PathBuf;
 
 /// Why something asked of `mo` has no usable answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,6 +34,8 @@ pub enum Error {
   Denied,
   /// Homebrew would act as the administrator by itself, which nir can't do for it.
   Homebrew,
+  /// The app left its folder but did not get to the Trash. Holds where it is.
+  Stranded(PathBuf),
 }
 
 impl fmt::Display for Error {
@@ -53,6 +56,11 @@ impl fmt::Display for Error {
         f,
         "Homebrew requires administrator access to uninstall this app, which nir does not support \
          yet."
+      ),
+      Self::Stranded(path) => write!(
+        f,
+        "The app could not be moved to the Trash. It was kept at {}.",
+        path.display()
       ),
       Self::Unreadable(what) => write!(
         f,

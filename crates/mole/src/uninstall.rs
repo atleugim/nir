@@ -144,7 +144,7 @@ pub fn plan(mole: &Mole, target: Target, cancel: &Cancel) -> Result<Plan, Error>
     return Err(Error::Failed("stopped".into()));
   }
   if plan.homebrew {
-    homebrew::check(&target.app.uninstall_name)?;
+    homebrew::check(&target.app.uninstall_name, &target.app.path)?;
   }
   Ok(plan)
 }
@@ -165,11 +165,14 @@ pub fn remove(
 ) -> Result<Vec<String>, Error> {
   let app = target.app.path.to_string_lossy();
   let sudo = Sudo::new()?;
-  let (result, access) = sudo.during(&app, shown.homebrew, administrator, || {
+  let (result, left) = sudo.during(&app, shown.homebrew, administrator, || {
     carry_out(mole, target, shown, &sudo, cancel, on_step)
   })?;
+  if let Some(path) = left.stranded {
+    return Err(Error::Stranded(path));
+  }
   match result {
-    Err(Error::Failed(_)) if access == Access::Denied && !cancel.is_cancelled() => {
+    Err(Error::Failed(_)) if left.access == Access::Denied && !cancel.is_cancelled() => {
       Err(Error::Denied)
     }
     result => result,
@@ -189,8 +192,8 @@ fn carry_out(
   let (mut terminal, mut plan) = ask(mole, target, Some(sudo), cancel)?;
   let goes = |path: &Path| shown.data.iter().any(|data| data == path);
   if !plan.matches(shown) && plan.choose(goes).matches(shown) {
-    choose(&mut terminal, plan.personal().count(), goes, target.home)?;
-    plan = parse_plan(&question(&mut terminal, cancel)?, target.home)?;
+    let end = choose(&mut terminal, plan.personal().count(), goes, target.home)?;
+    plan = parse_plan(&question(&mut terminal, end, cancel)?, target.home)?;
   }
   if !plan.matches(shown) {
     answer(&mut terminal, b"q")?;
@@ -258,7 +261,7 @@ fn ask(
     .map_err(|error| Error::Io(error.to_string()))?;
   env.extend(search.as_deref().map(|search| ("PATH", search)));
   let mut terminal = Terminal::open(mole, &args, &env, cancel)?;
-  let output = question(&mut terminal, cancel)?;
+  let output = question(&mut terminal, 0, cancel)?;
   let plan = parse_plan(&output, home).and_then(|plan| {
     if plan.files.contains(&app.path) {
       Ok(plan)
@@ -279,12 +282,11 @@ fn ask(
   }
 }
 
-/// Reads up to Mole's question, and returns all that was written.
+/// Reads up to Mole's question after `start`, and returns all that was written.
 #[cfg(unix)]
-fn question(terminal: &mut Terminal, cancel: &Cancel) -> Result<String, Error> {
-  let start = terminal.mark();
+fn question(terminal: &mut Terminal, start: usize, cancel: &Cancel) -> Result<String, Error> {
+  let mut end = false;
   loop {
-    let end = terminal.read(SOON) == Heard::End;
     if terminal.since(start).trim_end().ends_with(QUESTION) {
       return Ok(terminal.since(0));
     }
@@ -295,18 +297,20 @@ fn question(terminal: &mut Terminal, cancel: &Cancel) -> Result<String, Error> {
         last_line(&terminal.since(0))
       }));
     }
+    end = terminal.read(SOON) == Heard::End;
   }
 }
 
 /// Goes through Mole's own list of the person's data, which has `count` rows, and leaves marked
-/// what `goes`. Mole then asks again under a new plan, which tells whether it worked.
+/// what `goes`. Mole then asks again under a new plan, which tells whether it
+/// worked. Returns where that starts.
 #[cfg(unix)]
 fn choose(
   terminal: &mut Terminal,
   count: usize,
   goes: impl Fn(&Path) -> bool,
   home: &Path,
-) -> Result<(), Error> {
+) -> Result<usize, Error> {
   let start = terminal.mark();
   answer(terminal, b"d")?;
   let mut row = wait_for_row(terminal, start, home, |_| true).ok_or(LOST)?;
@@ -326,7 +330,7 @@ fn choose(
   terminal.send(b"\r")?;
   for _ in 0..10 {
     if terminal.mark() > end {
-      return Ok(());
+      return Ok(end);
     }
     terminal.read(SOON);
   }
@@ -395,14 +399,18 @@ fn wait_for_row(
 }
 
 /// Answers Mole's question. Mole throws away what was typed before it reads, so a key that gets no
-/// reaction is sent again.
+/// reaction is sent again. A new line is the reaction: the end of the question may still come.
 #[cfg(unix)]
 fn answer(terminal: &mut Terminal, key: &[u8]) -> Result<(), Error> {
   for _ in 0..5 {
     std::thread::sleep(Duration::from_millis(300));
+    let start = terminal.mark();
     terminal.send(key)?;
-    if terminal.read(Duration::from_secs(3)) != Heard::Nothing {
-      return Ok(());
+    let since = std::time::Instant::now();
+    while since.elapsed() < Duration::from_secs(3) {
+      if terminal.read(SOON) == Heard::End || terminal.since(start).contains('\n') {
+        return Ok(());
+      }
     }
   }
   Err(Error::Unreadable("the confirmation was not accepted"))
@@ -522,11 +530,21 @@ pub fn parse_plan(output: &str, home: &Path) -> Result<Plan, Error> {
     let (mark, rest) = line.split_once(' ').ok_or(UNKNOWN)?;
     let rest = rest.trim();
     let path = |text: &str| {
-      let path = match text.rsplit_once(" · ") {
-        Some((path, size)) if parse_size(size).is_some() => path,
-        _ => text,
+      let whole = from_home(text.trim(), home).ok_or(UNKNOWN)?;
+      let Some((short, size)) = text.rsplit_once(" · ") else {
+        return Ok(whole);
       };
-      from_home(path.trim(), home).ok_or(UNKNOWN)
+      if parse_size(size).is_none() {
+        return Ok(whole);
+      }
+      let short = from_home(short.trim(), home).ok_or(UNKNOWN)?;
+      // Mole leaves out a size it doesn't know, and a name may end like one.
+      let exists = |path: &Path| path.symlink_metadata().is_ok();
+      match (exists(&whole), exists(&short)) {
+        (true, true) => Err(UNKNOWN),
+        (true, false) => Ok(whole),
+        _ => Ok(short),
+      }
     };
     match (mark, &part) {
       // The app's name over its files. A warning has the same mark, but is indented.
@@ -637,6 +655,30 @@ mod tests {
 
   #[cfg(unix)]
   #[test]
+  fn a_name_that_ends_like_a_size_is_shown_whole() {
+    let home = std::env::temp_dir().join(format!("nir-size-{}", std::process::id()));
+    std::fs::create_dir_all(home.join("a · 4KB")).expect("a folder for the test");
+    let read = |line: &str| {
+      let plan = PLAN.replace("✓ /Applications/Notes Plus.app", &format!("✓ {line}"));
+      parse_plan(&plan, &home).map(|plan| plan.files)
+    };
+    // The fixture has a size after it.
+    let sized = read("~/a · 4KB");
+    let plan = PLAN.replace(
+      "Personal data kept",
+      "Personal data to remove\n  ✓ ~/a · 4KB\nPersonal data kept",
+    );
+    let bare = parse_plan(&plan, &home).map(|plan| plan.data.contains(&home.join("a · 4KB")));
+    std::fs::create_dir(home.join("a")).expect("one with the short name");
+    let either = parse_plan(&plan, &home);
+    let _ = std::fs::remove_dir_all(&home);
+    assert_eq!(sized, Ok(vec![home.join("a · 4KB")]));
+    assert_eq!(bare, Ok(true));
+    assert!(either.is_err());
+  }
+
+  #[cfg(unix)]
+  #[test]
   fn a_plan_with_anything_unknown_is_refused() {
     let home = Path::new(HOME);
     for (from, to) in [
@@ -705,7 +747,7 @@ mod tests {
 dir="$(dirname "$0")"
 echo "$MOLE_DELETE_MODE $*" >> "$dir/calls"
 [ -t 0 ] || exit 9
-printf '\n\033[1mFiles to be removed:\033[0m\n◎ Fake · 1KB\n  ✓ /Applications/Fake.app · 1KB\n'
+printf '\n\033[1mFiles to be removed:\033[0m\n◎ Fake · 1KB\n  ✓ /Library/Fake.app · 1KB\n'
 [ -f "$dir/extra" ] && printf '  ✓ /Applications/Extra\n'
 names=(one two three); on=(1 0 1); at=0
 row() {
@@ -719,6 +761,9 @@ while :; do
   printf '\nPersonal data kept:\n'
   for i in 0 1 2; do [ "${on[$i]}" = 0 ] && printf '  ⊙ ~/%s\n' "${names[$i]}"; done
   printf '\n➤ Remove 1 app, 1KB  \033[32mEnter\033[0m confirm, ESC cancel: '
+  if [ -f "$dir/slow" ]; then
+    sleep 1; /usr/bin/perl -MPOSIX=tcflush,TCIFLUSH -e 'tcflush(0, TCIFLUSH)'
+  fi
   IFS= read -r -s -n1 key || exit 3
   [ "$key" = d ] || break
   for i in 0 1 2; do row $i; done
@@ -729,15 +774,15 @@ while :; do
       '') break ;;
     esac
   done
-  printf '\033[2J\nFiles to be removed:\n◎ Fake · 1KB\n  ✓ /Applications/Fake.app · 1KB\n'
+  printf '\033[2J\nFiles to be removed:\n◎ Fake · 1KB\n  ✓ /Library/Fake.app · 1KB\n'
 done
 echo
 [ -z "$key" ] || exit 0
 [ "$1" = uninstall ] && [ "$2" = --dry-run ] && exit 4
 if [ -f "$dir/prompt" ]; then printf '%s' "$SUDO_PROMPT"; read -r given; fi
 sudo -n true || sudo -v < /dev/tty || { echo "Admin access denied"; exit 1; }
-size=$(sudo -n du -skP /Applications/Fake.app) || exit 1
-sudo -n /bin/rm -rf /Applications/Fake.app && exit 1
+size=$(sudo -n du -skP /Library/Fake.app) || exit 1
+sudo -n /bin/rm -rf /Library/Fake.app && exit 1
 echo "$size" > "$dir/size"
 printf '⠖ Uninstalling Fake...\r'
 echo "${on[*]}" > "$dir/removed"
@@ -752,7 +797,7 @@ printf '\n====\nUninstall complete\nRemoved 1 app · 1KB: Fake\n====\n'
           mole: Mole::new(program),
           app: App {
             name: "Fake".into(),
-            path: "/Applications/Fake.app".into(),
+            path: "/Library/Fake.app".into(),
             size: "1KB".into(),
             source: "App".into(),
             uninstall_name: String::new(),
@@ -807,8 +852,8 @@ printf '\n====\nUninstall complete\nRemoved 1 app · 1KB: Fake\n====\n'
       }
 
       fn run(&mut self, command: &[&str]) -> std::io::Result<(i32, String)> {
-        assert_eq!(command, ["/usr/bin/du", "-skP", "/Applications/Fake.app"]);
-        Ok((0, "12 /Applications/Fake.app".into()))
+        assert_eq!(command, ["/usr/bin/du", "-skP", "/Library/Fake.app"]);
+        Ok((0, "12 /Library/Fake.app".into()))
       }
     }
 
@@ -821,7 +866,7 @@ printf '\n====\nUninstall complete\nRemoved 1 app · 1KB: Fake\n====\n'
     #[test]
     fn a_plan_removes_nothing() {
       let fake = Fake::new("plan");
-      assert_eq!(fake.plan().files, [Path::new("/Applications/Fake.app")]);
+      assert_eq!(fake.plan().files, [Path::new("/Library/Fake.app")]);
       assert!(!fake.removed());
     }
 
@@ -833,14 +878,21 @@ printf '\n====\nUninstall complete\nRemoved 1 app · 1KB: Fake\n====\n'
       assert_eq!(result, Ok(Vec::new()));
       assert_eq!(person.asked, 1);
       let size = std::fs::read_to_string(fake.dir.join("size")).expect("the size");
-      assert_eq!(size, "12 /Applications/Fake.app\n");
+      assert_eq!(size, "12 /Library/Fake.app\n");
       assert!(fake.removed());
       let calls = std::fs::read_to_string(fake.dir.join("calls")).expect("the calls");
       assert_eq!(
         calls,
-        "trash uninstall --dry-run /Applications/Fake.app\n\
-         trash uninstall /Applications/Fake.app\n"
+        "trash uninstall --dry-run /Library/Fake.app\n\
+         trash uninstall /Library/Fake.app\n"
       );
+    }
+
+    #[test]
+    fn a_key_mole_threw_away_is_sent_again() {
+      let fake = Fake::new("slow");
+      std::fs::write(fake.dir.join("slow"), "").expect("it will be slow");
+      assert_eq!(fake.plan().files, [Path::new("/Library/Fake.app")]);
     }
 
     #[test]

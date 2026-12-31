@@ -1,7 +1,10 @@
 //! What Homebrew noted about an app when it installed it.
 
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
+use rustix::fs::{Access, access};
+use rustix::process::getuid;
 use serde_json::Value;
 
 use crate::Error;
@@ -9,9 +12,9 @@ use crate::Error;
 /// Where Homebrew keeps what it installed, on Apple silicon and on Intel.
 const FOLDERS: [&str; 2] = ["/opt/homebrew/Caskroom", "/usr/local/Caskroom"];
 
-/// Fails if Homebrew needs an administrator to uninstall `cask`. It calls the system's own `sudo`,
+/// Fails if Homebrew needs an administrator to uninstall `cask`, which put `app` there. It calls the system's own `sudo`,
 /// which nir can't answer, and would stop halfway.
-pub(crate) fn check(cask: &str) -> Result<(), Error> {
+pub(crate) fn check(cask: &str, app: &Path) -> Result<(), Error> {
   let note = |folder: &&str| -> PathBuf {
     let folder = Path::new(folder).join(cask);
     folder.join(".metadata/INSTALL_RECEIPT.json")
@@ -23,11 +26,48 @@ pub(crate) fn check(cask: &str) -> Result<(), Error> {
     .filter(|_| !cask.is_empty() && !cask.contains('/'))
     .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
     .ok_or(Error::Unreadable("the Homebrew installation receipt"))?;
-  if needs_administrator(&note, |path| path.exists()) {
+  if needs_administrator(&note, |path| path.exists()) || is_locked(app, getuid().as_raw()) {
     Err(Error::Homebrew)
   } else {
     Ok(())
   }
+}
+
+/// Whether `app` holds something the person, whose id is `person`, can't delete. An app that updates
+/// itself as the administrator may leave folders like that.
+fn is_locked(app: &Path, person: u32) -> bool {
+  let writable = |folder: &Path| access(folder, Access::WRITE_OK | Access::EXEC_OK).is_ok();
+  if !app.parent().is_some_and(writable) {
+    return true;
+  }
+  let mut folders = vec![app.to_path_buf()];
+  while let Some(folder) = folders.pop() {
+    let Ok(about) = folder.symlink_metadata() else {
+      continue;
+    };
+    if !about.is_dir() {
+      continue;
+    }
+    // Homebrew opens up the ones the person owns.
+    let own = about.uid() == person;
+    let Ok(entries) = std::fs::read_dir(&folder) else {
+      if own {
+        continue;
+      }
+      return true;
+    };
+    let mut empty = true;
+    for entry in entries.flatten() {
+      empty = false;
+      if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+        folders.push(entry.path());
+      }
+    }
+    if !own && !empty && !writable(&folder) {
+      return true;
+    }
+  }
+  false
 }
 
 /// Whether uninstalling takes an administrator. What is not known counts as if it did.
@@ -40,6 +80,15 @@ fn needs_administrator(note: &Value, exists: impl Fn(&Path) -> bool) -> bool {
     // Mole runs Homebrew without it.
     "zap" => false,
     "keyboard_layout" => true,
+    // Code of the cask, which the receipt only names.
+    "uninstall_preflight" | "uninstall_postflight" => true,
+    "uninstall_preflight_steps" | "uninstall_postflight_steps" => {
+      asks(value)
+        || any(value, &|key, value| {
+          let kind = value.as_str().unwrap_or_default();
+          key == "type" && ["delete_keychain_certificate", "set_ownership"].contains(&kind)
+        })
+    }
     "uninstall" => {
       let mut steps = list(value).iter().filter_map(Value::as_object).flatten();
       steps.any(|(step, value)| match step.as_str() {
@@ -73,11 +122,18 @@ fn list(value: &Value) -> &[Value] {
 
 /// Whether anything in `value` says it uses `sudo`.
 fn asks(value: &Value) -> bool {
+  any(value, &|key, value| {
+    key == "sudo" && !matches!(value, Value::Bool(false) | Value::Null)
+  })
+}
+
+/// Whether `test` holds for a key and its value anywhere in `value`.
+fn any(value: &Value, test: &dyn Fn(&str, &Value) -> bool) -> bool {
   match value {
-    Value::Array(values) => values.iter().any(asks),
-    Value::Object(values) => values.iter().any(|(key, value)| {
-      (key == "sudo" && !matches!(value, Value::Bool(false) | Value::Null)) || asks(value)
-    }),
+    Value::Array(values) => values.iter().any(|value| any(value, test)),
+    Value::Object(values) => values
+      .iter()
+      .any(|(key, value)| test(key, value) || any(value, test)),
     _ => false,
   }
 }
@@ -98,6 +154,7 @@ mod tests {
       r#"[{"uninstall": [{"quit": "a.b", "script": {"executable": "x", "sudo": false}}]},
           {"app": ["A.app"]}, {"binary": ["a", {"target": "b"}]},
           {"uninstall": [{"launchctl": "gone"}]},
+          {"postflight": null}, {"uninstall_postflight_steps": [{"steps": [{"type": "remove"}]}]},
           {"zap": [{"delete": "/Library/A"}]}]"#
     ));
   }
@@ -113,10 +170,39 @@ mod tests {
       r#"[{"uninstall": [{"script": {"executable": "x", "sudo": true}}]}]"#,
       r#"[{"uninstall": [{"something_new": "a"}]}]"#,
       r#"[{"uninstall_preflight_steps": [{"steps": [{"sudo": "if_needed"}]}]}]"#,
+      r#"[{"uninstall_preflight": null}]"#,
+      r#"[{"uninstall_postflight": null}]"#,
+      r#"[{"uninstall_postflight_steps": [{"steps": [{"type": "set_ownership"}]}]}]"#,
+      r#"[{"uninstall_preflight_steps": [{"steps": [{"type": "delete_keychain_certificate"}]}]}]"#,
       r#"[{"keyboard_layout": ["a"]}]"#,
       "null",
     ] {
       assert!(needs(artifacts), "{artifacts}");
     }
+  }
+
+  #[test]
+  fn an_app_with_a_folder_of_someone_else_is_locked() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("nir-locked-{}", std::process::id()));
+    let inner = dir.join("A.app/Contents");
+    std::fs::create_dir_all(&inner).expect("a folder for the test");
+    let person = getuid().as_raw();
+    let close = |mode| {
+      std::fs::set_permissions(&inner, std::fs::Permissions::from_mode(mode)).expect("the mode")
+    };
+    let app = dir.join("A.app");
+    close(0o555);
+    // With another id, what the person owns looks like someone else's.
+    let empty = is_locked(&app, person + 1);
+    close(0o755);
+    std::fs::write(inner.join("file"), "").expect("a file");
+    let open = is_locked(&app, person + 1);
+    close(0o555);
+    let (own, other) = (is_locked(&app, person), is_locked(&app, person + 1));
+    close(0o755);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!((empty, open, own, other), (false, false, false, true));
+    assert!(is_locked(Path::new("/Library/A.app"), person));
   }
 }

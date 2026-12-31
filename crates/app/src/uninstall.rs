@@ -30,6 +30,8 @@ const SUMMARY_HEIGHT: f32 = 260.0;
 const BUSY_OPACITY: f32 = 0.5;
 /// What a button says while what it works on is being read again.
 const REFRESHING: &str = "Refreshing…";
+/// What an app is at while the system's dialog is open.
+const ASKING: &str = "Waiting for administrator access";
 /// How many plans are made at once.
 const LOOKS: usize = 3;
 
@@ -361,6 +363,7 @@ impl Uninstall {
       Event::Ended(ix, result) => {
         removal.items[ix].stage = match result {
           Ok(notes) => Stage::Done(notes),
+          Err(error @ mole::Error::Stranded(_)) => Stage::Failed(error.to_string()),
           Err(_) if removal.cancel.is_cancelled() => {
             Stage::Failed("Canceled. Some files may already have been removed.".into())
           }
@@ -427,7 +430,8 @@ impl Uninstall {
     let mut text = match done.as_slice() {
       [] => None,
       [(name, true)] => Some(format!(
-        "{name} was uninstalled by Homebrew. The associated files were moved to the Trash."
+        "{name} was uninstalled by Homebrew, which may also remove dependencies that are no longer \
+         needed. The associated files were moved to the Trash."
       )),
       [(name, false)] => Some(format!(
         "{name} was moved to the Trash. Empty the Trash to reclaim the space."
@@ -438,7 +442,10 @@ impl Uninstall {
           done.len()
         );
         if done.iter().any(|(_, homebrew)| *homebrew) {
-          text.push_str(" Apps installed with Homebrew were permanently deleted.");
+          text.push_str(
+            " Apps installed with Homebrew were permanently deleted, and Homebrew may also remove \
+             dependencies that are no longer needed.",
+          );
         }
         Some(text)
       }
@@ -518,7 +525,7 @@ impl Uninstall {
     if apps.iter().any(|(_, plan)| plan.homebrew) {
       dialog = dialog.warning(
         "Apps installed with Homebrew will be permanently deleted. They can't be recovered from \
-         the Trash.",
+         the Trash. Homebrew may also permanently delete dependencies that are no longer needed.",
       );
     }
     if apps.iter().any(|(_, plan)| plan.open) {
@@ -548,10 +555,17 @@ impl Uninstall {
         Stage::Done(_) | Stage::Changed | Stage::Failed(_)
       )
     };
+    // The system's dialog can't be closed for the person, and what runs as the administrator ends
+    // by itself.
+    let asking = |item: &Item| matches!(&item.stage, Stage::Working(step) if step == ASKING);
     let status = if removal.refreshing {
       "Refreshing the list of apps…".to_owned()
     } else if stopping {
-      "Stopping…".to_owned()
+      if removal.items.iter().any(asking) {
+        "Stopping. Close the administrator dialog to continue.".to_owned()
+      } else {
+        "Stopping after the current step…".to_owned()
+      }
     } else {
       let ended = removal.items.iter().filter(ended).count();
       format!("{ended} of {} completed", removal.items.len())
@@ -735,6 +749,7 @@ fn remove_all(
     let _ = events.try_send(Event::Step(ix, "Verifying".into()));
     let mut administrator = Asking {
       access: &mut access,
+      cancel,
       ix,
       events,
     };
@@ -756,7 +771,12 @@ fn remove_all(
       },
     );
     if result.is_ok() {
-      gone.extend(plan.going().cloned());
+      // Mole may leave some of it, and says so in its notes.
+      let is_gone = |path: &&PathBuf| {
+        let about = path.symlink_metadata();
+        about.is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+      };
+      gone.extend(plan.going().filter(is_gone).cloned());
     }
     let _ = events.try_send(Event::Ended(ix, result));
   }
@@ -774,19 +794,26 @@ enum Access {
 /// Asks for it when an app first needs it, and tells the screen meanwhile.
 struct Asking<'a> {
   access: &'a mut Access,
+  cancel: &'a Cancel,
   ix: usize,
   events: &'a async_channel::Sender<Event>,
 }
 
 impl uninstall::Administrator for Asking<'_> {
   fn allow(&mut self) -> bool {
+    if self.cancel.is_cancelled() {
+      return false;
+    }
     if matches!(self.access, Access::NotAsked) {
-      let step = "Waiting for administrator access".into();
-      let _ = self.events.try_send(Event::Step(self.ix, step));
+      let _ = self.events.try_send(Event::Step(self.ix, ASKING.into()));
       *self.access = match Administrator::ask() {
         Ok(Some(administrator)) => Access::Allowed(administrator),
         Ok(None) | Err(_) => Access::Denied,
       };
+      // The dialog is closed, and Mole may take a while to say what comes next.
+      let _ = self
+        .events
+        .try_send(Event::Step(self.ix, "Uninstalling".into()));
     }
     matches!(self.access, Access::Allowed(_))
   }

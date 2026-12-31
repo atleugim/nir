@@ -58,8 +58,9 @@ impl Terminal {
     // When `mo` ends, the system hangs up on all it left in this terminal, and Mole finishes some
     // work, such as the Dock's, after that. An ignored signal stays ignored in what a program
     // starts. A cancel uses another signal.
+    // Without echo, all that is written after a key comes from Mole, so it tells that Mole took it.
     let mut command = CommandBuilder::new("/bin/sh");
-    command.args(["-c", r#"trap "" HUP; exec "$0" "$@""#]);
+    command.args(["-c", r#"trap "" HUP; stty -echo; exec "$0" "$@""#]);
     command.arg(mole.program());
     command.args(args);
     command.env("PATH", search_path(mole.program()));
