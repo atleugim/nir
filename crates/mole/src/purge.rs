@@ -21,7 +21,7 @@ pub fn preview(mole: &Mole, home: &Path, cancel: &Cancel) -> Result<Vec<Artifact
 fn parse(output: &str, home: &Path) -> Result<Vec<Artifact>, Error> {
   let nothing_found = output.contains("No old project artifacts to clean");
   if !output.contains("Dry run complete") && !nothing_found {
-    return Err(Error::Unreadable("the search did not finish"));
+    return Err(Error::Unreadable("incomplete scan"));
   }
   Ok(
     output

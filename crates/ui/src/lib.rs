@@ -1,6 +1,7 @@
 //! The design system: tokens, and every component the app's screens are built from. The look
 //! follows Cloudflare's Kumo (MIT, see `licenses/LICENSE-kumo.txt`).
 
+pub mod alert_dialog;
 pub mod badge;
 pub mod button;
 pub mod card;

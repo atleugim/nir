@@ -3,6 +3,7 @@
 use gpui::{Context, IntoElement, Render, SharedString, Task, Window, div, prelude::*};
 use mole::clean::{self, ItemKind, Preview};
 use mole::command::{Cancel, Mole};
+use ui::alert_dialog::AlertDialog;
 use ui::button::{Button, ButtonVariant};
 use ui::card::{CardEdge, CardEdges, banner, card_row, log_box};
 use ui::colors::Colors;
@@ -10,7 +11,7 @@ use ui::row::setting_row;
 use ui::text::{group_label, note};
 
 use crate::job;
-use crate::page::{self, Load, confirm, message, page, scroll};
+use crate::page::{self, Load, message, page, scroll};
 
 /// How many of the last lines of a run are shown.
 const LOG_LINES: usize = 200;
@@ -98,7 +99,7 @@ impl Clean {
       let _ = this.update(cx, |this, cx| {
         this.cancel = None;
         this.result = Some(match result {
-          Ok(_) => Ok("Cleanup finished. Details from mo are below.".into()),
+          Ok(_) => Ok("Cleanup complete. See the details below.".into()),
           Err(error) => Err(error.to_string().into()),
         });
         job::finish(cx);
@@ -125,7 +126,7 @@ impl Clean {
           };
           let detail: SharedString = match item.kind {
             ItemKind::Review => format!("Kept · {}", item.detail).into(),
-            ItemKind::Removed if item.detail == "would clean" => "Size not measured".into(),
+            ItemKind::Removed if item.detail == "would clean" => "Size unavailable".into(),
             ItemKind::Removed | ItemKind::Note => item.detail.clone().into(),
           };
           card_row(edges(ix, last), colors)
@@ -170,7 +171,7 @@ impl Render for Clean {
       actions.push(
         Button::new(
           "look",
-          if looked { "Scan again" } else { "Scan" },
+          if looked { "Rescan" } else { "Scan" },
           if ready {
             ButtonVariant::Secondary
           } else {
@@ -180,9 +181,9 @@ impl Render for Clean {
         .on_click(cx.listener(|this, _, _, cx| this.look(cx)))
         .into_any_element(),
       );
-      if ready && !self.asking && !job::is_running(cx) {
+      if ready && !job::is_running(cx) {
         actions.push(
-          Button::new("clean", "Clean…", ButtonVariant::Primary)
+          Button::new("clean", "Clean", ButtonVariant::Primary)
             .on_click(cx.listener(|this, _, _, cx| {
               this.asking = true;
               cx.notify();
@@ -209,16 +210,16 @@ impl Render for Clean {
     } else {
       match &self.preview {
         Load::Idle => message(
-          "Scan first to see what would be removed. Nothing is removed yet.",
+          "Scan to review what can be removed. Nothing is removed until you confirm.",
           colors,
         )
         .into_any_element(),
         Load::Loading => {
-          message("Scanning. This can take half a minute…", colors).into_any_element()
+          message("Scanning… This may take up to a minute.", colors).into_any_element()
         }
         Load::Failed(problem) => banner(problem.clone(), colors).into_any_element(),
         Load::Ready(preview) if preview.sections.is_empty() => {
-          message("Nothing to clean.", colors).into_any_element()
+          message("No items to clean.", colors).into_any_element()
         }
         Load::Ready(preview) => div()
           .flex_1()
@@ -227,23 +228,19 @@ impl Render for Clean {
           .flex_col()
           .gap_4()
           .when(self.asking, |content| {
-            content.child(confirm(
-              "Everything listed is removed permanently, except what is marked as kept. On a Mac \
-               this also empties the Trash if mo has access to it.",
-              "Clean now",
-              cx.listener(|this, _, _, cx| {
-                this.asking = false;
-                cx.notify();
-              }),
-              cx.listener(|this, _, _, cx| this.run(cx)),
-              colors,
-            ))
-          })
+        content.child(AlertDialog::new("confirm-clean", "Permanently delete these items?", "All listed items will be deleted, except those marked as kept. This action can't be undone. On macOS, the Trash may also be emptied.", "Clean",
+          cx.listener(|this, _, _, cx| {
+            this.asking = false;
+            cx.notify();
+          }),
+          cx.listener(|this, _, _, cx| this.run(cx)),
+        ).danger())
+      })
           .children(
             preview
               .total
               .as_ref()
-              .map(|total| note(format!("Can be freed: {total}"), colors)),
+              .map(|total| note(format!("Reclaimable space: {total}"), colors)),
           )
           .child(Self::listing(preview, colors))
           .into_any_element(),
@@ -251,7 +248,7 @@ impl Render for Clean {
     };
     page(
       "Clean",
-      "Caches, logs and leftovers from apps and developer tools.",
+      "Remove caches, logs and residual files from apps and developer tools.",
       actions,
       content,
       colors,

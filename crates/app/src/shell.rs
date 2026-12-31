@@ -101,12 +101,11 @@ impl Shell {
         this.engine = match found {
           Found::Ready(mole) => Engine::Ready(Screens::new(mole, window, cx)),
           Found::TooOld(version) => Engine::Unusable(format!(
-            "You have mo {version}, and nir needs {MINIMUM} or later. Update it with \
+            "nir requires Mole {MINIMUM} or later. The installed version is {version}. Run \
              `mo update`, then try again."
           )),
           Found::Missing => Engine::Unusable(format!(
-            "nir cleans with the mo CLI and couldn't find it. Install it with `{}`, then try \
-             again.",
+            "Mole is not installed. Run `{}`, then try again.",
             if cfg!(windows) {
               "scoop install mole"
             } else {
@@ -155,10 +154,10 @@ impl Shell {
   fn content(&self, cx: &mut Context<Self>) -> AnyElement {
     let colors = Colors::active(cx);
     match &self.engine {
-      Engine::Looking => message("Looking for mo…", colors).into_any_element(),
+      Engine::Looking => message("Locating Mole…", colors).into_any_element(),
       Engine::Unusable(problem) => page::page(
-        "mo is needed",
-        "nir is the interface. The Mole CLI does the cleaning.",
+        "Mole is required",
+        "nir uses the Mole command-line tool to perform maintenance.",
         vec![
           Button::new("retry", "Try again", ButtonVariant::Primary)
             .on_click(cx.listener(|this, _, window, cx| this.look_for_mole(window, cx)))

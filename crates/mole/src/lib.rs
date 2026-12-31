@@ -3,14 +3,21 @@
 
 pub mod clean;
 pub mod command;
+#[cfg(unix)]
+mod homebrew;
 pub mod locate;
 pub mod optimize;
 pub mod purge;
+#[cfg(unix)]
+mod sudo;
+#[cfg(unix)]
+mod terminal;
 pub mod text;
 pub mod uninstall;
 pub mod whitelist;
 
 use std::fmt;
+use std::path::PathBuf;
 
 /// Why something asked of `mo` has no usable answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,17 +28,43 @@ pub enum Error {
   Failed(String),
   /// `mo` ended well but its output lacks what marks a finished preview, so it can't be trusted.
   Unreadable(&'static str),
+  /// What `mo` is about to do is not what was shown, so it was told not to.
+  Changed,
+  /// The person did not let it act as the administrator.
+  Denied,
+  /// Homebrew would act as the administrator by itself, which nir can't do for it.
+  Homebrew,
+  /// The app left its folder but did not get to the Trash. Holds where it is.
+  Stranded(PathBuf),
 }
 
 impl fmt::Display for Error {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
-      Self::Io(message) => write!(f, "Couldn't run mo: {message}"),
-      Self::Failed(message) if message.is_empty() => write!(f, "mo ended with an error."),
-      Self::Failed(message) => write!(f, "mo ended with an error: {message}"),
+      Self::Io(message) => write!(f, "Unable to run Mole: {message}"),
+      Self::Failed(message) if message.is_empty() => write!(f, "Mole reported an error."),
+      Self::Failed(message) => write!(f, "Mole reported an error: {message}"),
+      Self::Changed => write!(
+        f,
+        "The associated files changed after the preview. Nothing was removed. Review the updated list."
+      ),
+      Self::Denied => write!(
+        f,
+        "Administrator access was not granted. The app was not removed."
+      ),
+      Self::Homebrew => write!(
+        f,
+        "Homebrew requires administrator access to uninstall this app, which nir does not support \
+         yet."
+      ),
+      Self::Stranded(path) => write!(
+        f,
+        "The app could not be moved to the Trash. It was kept at {}.",
+        path.display()
+      ),
       Self::Unreadable(what) => write!(
         f,
-        "Couldn't read mo's answer ({what}). Nothing will be removed from this preview."
+        "Unable to read the response from Mole ({what}). Removal is disabled."
       ),
     }
   }

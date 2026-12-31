@@ -7,6 +7,7 @@ use mole::command::{Cancel, Mole};
 use mole::purge::{self, Artifact};
 use mole::text::format_size;
 use system::trash::Snapshot;
+use ui::alert_dialog::AlertDialog;
 use ui::button::{Button, ButtonVariant};
 use ui::card::banner;
 use ui::checkbox::checkbox;
@@ -15,7 +16,7 @@ use ui::row::{RowSize, list_row};
 use ui::text::note;
 
 use crate::job;
-use crate::page::{self, Load, confirm, message, page, scroll, short_path};
+use crate::page::{self, Load, message, page, scroll, short_path};
 
 /// An artifact, and how it was when Mole listed it.
 struct Found {
@@ -117,11 +118,14 @@ impl Projects {
         this.moving = false;
         job::finish(cx);
         this.report = Some(if problems.is_empty() {
-          Ok(format!("Folders moved to the Trash: {moved}. Empty it to free the space.").into())
+          Ok(
+            format!("Folders moved to the Trash: {moved}. Empty the Trash to reclaim the space.")
+              .into(),
+          )
         } else {
           Err(
             format!(
-              "Folders moved to the Trash: {moved}. Couldn't move: {}",
+              "Folders moved to the Trash: {moved}. Unable to move: {}",
               problems.join("; ")
             )
             .into(),
@@ -143,6 +147,14 @@ impl Projects {
   }
 }
 
+/// `count` folders, in words.
+fn folders(count: usize) -> String {
+  match count {
+    1 => "1 folder".into(),
+    count => format!("{count} folders"),
+  }
+}
+
 impl Render for Projects {
   fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
     let colors = Colors::active(cx);
@@ -161,9 +173,9 @@ impl Render for Projects {
         .on_click(cx.listener(|this, _, _, cx| this.look(cx)))
         .into_any_element(),
       );
-      if !self.picked.is_empty() && !self.asking && !job::is_running(cx) {
+      if !self.picked.is_empty() && !job::is_running(cx) {
         actions.push(
-          Button::new("move", "Move to Trash…", ButtonVariant::Primary)
+          Button::new("move", "Move to Trash", ButtonVariant::Primary)
             .on_click(cx.listener(|this, _, _, cx| {
               this.asking = true;
               cx.notify();
@@ -175,14 +187,14 @@ impl Render for Projects {
 
     let list = match &self.found {
       Load::Idle => message(
-        "Scan for folders that can be made again: dependencies, build output and caches.",
+        "Scan for dependencies, build output and caches that can be regenerated.",
         colors,
       )
       .into_any_element(),
       Load::Loading => message("Scanning your projects…", colors).into_any_element(),
       Load::Failed(problem) => banner(problem.clone(), colors).into_any_element(),
       Load::Ready(found) if found.is_empty() => {
-        message("No folders to clean.", colors).into_any_element()
+        message("No removable folders found.", colors).into_any_element()
       }
       Load::Ready(found) => scroll("projects-list")
         .gap_0p5()
@@ -191,7 +203,7 @@ impl Render for Projects {
           let size = found
             .artifact
             .size
-            .map_or("not measured".into(), format_size);
+            .map_or("Size unavailable".into(), format_size);
           list_row(("artifact", ix), RowSize::Regular, picked, colors)
             .flex_none()
             .child(checkbox(picked, colors))
@@ -238,26 +250,19 @@ impl Render for Projects {
         Err(problem) => banner(problem.clone(), colors),
       }))
       .when(self.asking, |content| {
-        content.child(confirm(
-          format!(
-            "Folders to move to the Trash: {}. You will have to reinstall or rebuild those \
-             projects to use them again.",
-            self.picked.len()
-          ),
-          "Move now",
+        content.child(AlertDialog::new("confirm-projects", format!("Move {} to the Trash?", folders(self.picked.len())), "The affected projects will need to be reinstalled or rebuilt before you use them again.", "Move to Trash",
           cx.listener(|this, _, _, cx| {
             this.asking = false;
             cx.notify();
           }),
           cx.listener(|this, _, _, cx| this.move_picked(cx)),
-          colors,
-        ))
+        ).danger())
       })
       .children(summary)
       .child(list);
     page(
       "Projects",
-      "Dependencies and build output of projects you don't need right now.",
+      "Remove dependencies and build output from inactive projects.",
       actions,
       content,
       colors,

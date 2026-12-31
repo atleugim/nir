@@ -1,12 +1,10 @@
-//! What every screen shares: its frame, the state of what it loads, and the question before a
-//! change.
+//! What every screen shares: its frame, and the state of what it loads.
 
 use std::path::{Path, PathBuf};
 
-use gpui::{AnyElement, App, ClickEvent, Div, SharedString, Stateful, Window, div, prelude::*, px};
-use ui::button::{Button, ButtonVariant};
+use gpui::{AnyElement, Div, SharedString, Stateful, div, prelude::*, px};
 use ui::colors::Colors;
-use ui::text::{body, empty_state, title, warning};
+use ui::text::{body, empty_state, title};
 use ui::tokens::TITLEBAR_HEIGHT;
 
 /// Something a screen asks for and waits on.
@@ -91,31 +89,6 @@ pub(crate) fn scroll(id: &'static str) -> Stateful<Div> {
 pub(crate) fn message(text: impl Into<SharedString>, colors: Colors) -> Div {
   let text: SharedString = text.into();
   empty_state(div().max_w(px(460.0)).text_center().child(text), colors)
-}
-
-/// The question before a change: what will happen, a way out and the change itself.
-pub(crate) fn confirm(
-  question: impl Into<SharedString>,
-  action: &'static str,
-  on_cancel: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-  on_confirm: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-  colors: Colors,
-) -> Div {
-  div()
-    .flex_none()
-    .flex()
-    .items_center()
-    .justify_between()
-    .gap_4()
-    .child(warning(question, colors).min_w_0())
-    .child(
-      div()
-        .flex_none()
-        .flex()
-        .gap_2()
-        .child(Button::new("confirm-no", "Cancel", ButtonVariant::Secondary).on_click(on_cancel))
-        .child(Button::new("confirm-yes", action, ButtonVariant::Primary).on_click(on_confirm)),
-    )
 }
 
 /// The person's home folder.

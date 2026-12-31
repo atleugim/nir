@@ -17,8 +17,13 @@ const GRADIENT_TOP: f32 = 0.15;
 const GRADIENT_TOP_HOVER: f32 = 0.3;
 /// How much black its edge takes.
 const PRIMARY_EDGE: f32 = 0.1;
+/// The most a danger button's red may have of each.
+const DANGER_SATURATION: f32 = 0.75;
+const DANGER_LIGHTNESS: f32 = 0.45;
 /// The gap between a primary button and its ring, which is the button's own color.
 const PRIMARY_RING_OFFSET: f32 = 2.0;
+/// Opacity of a disabled button.
+const DISABLED_OPACITY: f32 = 0.5;
 /// The name a button's face hears the pointer under.
 const GROUP: &str = "button";
 
@@ -29,6 +34,8 @@ pub enum ButtonVariant {
   Primary,
   /// Any other action.
   Secondary,
+  /// The answer that removes something, in the question before it.
+  Danger,
 }
 
 /// What the component calls when it is clicked, or on Enter or Space while it has focus.
@@ -45,6 +52,7 @@ pub struct Button {
   variant: ButtonVariant,
   size: ControlSize,
   focus_handle: Option<FocusHandle>,
+  disabled: bool,
   on_click: Option<ClickHandler>,
 }
 
@@ -61,6 +69,7 @@ impl Button {
       variant,
       size: ControlSize::Base,
       focus_handle: None,
+      disabled: false,
       on_click: None,
     }
   }
@@ -81,6 +90,12 @@ impl Button {
     self
   }
 
+  /// Shows it faded and ignores the pointer and the keyboard.
+  pub fn disabled(mut self, disabled: bool) -> Self {
+    self.disabled = disabled;
+    self
+  }
+
   pub fn on_click(
     mut self,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -95,10 +110,18 @@ fn lighter(color: Hsla, amount: f32) -> Hsla {
   color.blend(gpui::white().opacity(amount))
 }
 
-/// The face of a primary button: a gradient that starts lighter under the pointer, with a bright
+/// The theme's red, dark enough for white text: as a theme has it, it is made to be text itself.
+fn danger(red: Hsla) -> Hsla {
+  Hsla {
+    s: red.s.min(DANGER_SATURATION),
+    l: red.l.min(DANGER_LIGHTNESS),
+    ..red
+  }
+}
+
+/// The face of a button filled with `base`: a gradient that starts lighter under the pointer, with a bright
 /// line along its top.
-fn primary_face(radius: f32, colors: Colors) -> Stateful<Div> {
-  let base = colors.button_primary;
+fn primary_face(radius: f32, base: Hsla) -> Stateful<Div> {
   let gradient = move |top: f32| {
     linear_gradient(
       180.0,
@@ -146,7 +169,12 @@ impl RenderOnce for Button {
     let (text, face, ring_offset) = match self.variant {
       ButtonVariant::Primary => (
         colors.button_primary_text,
-        primary_face(radius, colors),
+        primary_face(radius, colors.button_primary),
+        PRIMARY_RING_OFFSET,
+      ),
+      ButtonVariant::Danger => (
+        gpui::white(),
+        primary_face(radius, danger(colors.status_blocked)),
         PRIMARY_RING_OFFSET,
       ),
       ButtonVariant::Secondary => (colors.text, secondary_face(radius, colors), -1.0),
@@ -168,9 +196,19 @@ impl RenderOnce for Button {
     };
     div()
       .id(self.id)
-      .group(GROUP)
-      .when_some(self.focus_handle, |button, handle| {
-        button.track_focus(&handle)
+      .map(|button| {
+        if self.disabled {
+          // Out of the group, its face doesn't hear the pointer.
+          button.opacity(DISABLED_OPACITY)
+        } else {
+          button
+            .group(GROUP)
+            .cursor_pointer()
+            .when_some(self.focus_handle, |button, handle| {
+              button.track_focus(&handle)
+            })
+            .when_some(self.on_click, |button, on_click| button.on_click(on_click))
+        }
       })
       .relative()
       .flex()
@@ -179,7 +217,6 @@ impl RenderOnce for Button {
       .justify_center()
       .h(px(self.size.height()))
       .px(px(self.size.padding()))
-      .cursor_pointer()
       .text_size(px(self.size.text()))
       .font_weight(FontWeight::MEDIUM)
       .text_color(text)
@@ -187,7 +224,6 @@ impl RenderOnce for Button {
       .child(face)
       .children(control_ring(focused, radius, ring_offset, colors))
       .child(label)
-      .when_some(self.on_click, |button, on_click| button.on_click(on_click))
   }
 }
 

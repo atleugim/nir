@@ -42,17 +42,40 @@ impl Cancel {
   /// Starts `command` unless already cancelled. Both happen under the lock, so a cancel can't fall
   /// between them.
   fn start(&self, command: &mut Command) -> Result<Child, Error> {
+    self.start_with(|| {
+      let child = command.spawn().map_err(io)?;
+      let pid = child.id();
+      Ok((child, Some(pid)))
+    })
+  }
+
+  /// [`Cancel::start`] for a program started some other way. `spawn` gives it with its id.
+  pub(crate) fn start_with<T>(
+    &self,
+    spawn: impl FnOnce() -> Result<(T, Option<u32>), Error>,
+  ) -> Result<T, Error> {
     let mut state = self.0.lock().unwrap();
     if state.cancelled {
       return Err(Error::Failed("stopped".into()));
     }
-    let child = command.spawn().map_err(io)?;
-    state.pid = Some(child.id());
+    let (child, pid) = spawn()?;
+    state.pid = pid;
     Ok(child)
   }
 
+  /// Stops a program given up on, if it still runs, without counting it as cancelled. Returns
+  /// whether there was one, which is then forgotten and has to be reaped.
+  #[cfg(unix)]
+  pub(crate) fn give_up(&self) -> bool {
+    let pid = self.0.lock().unwrap().pid.take();
+    if let Some(pid) = pid {
+      terminate(pid);
+    }
+    pid.is_some()
+  }
+
   /// Forgets a process about to be reaped, whose id the system may give to another one.
-  fn finished(&self) {
+  pub(crate) fn finished(&self) {
     self.0.lock().unwrap().pid = None;
   }
 }
@@ -139,12 +162,12 @@ impl Mole {
   }
 }
 
-fn io(error: std::io::Error) -> Error {
+pub(crate) fn io(error: std::io::Error) -> Error {
   Error::Io(error.to_string())
 }
 
 /// The PATH `mo` runs with: its own folder first, so it finds the tools installed beside it.
-fn search_path(program: &Path) -> std::ffi::OsString {
+pub(crate) fn search_path(program: &Path) -> std::ffi::OsString {
   let own = program.parent().map(Path::to_path_buf);
   let inherited = std::env::var_os("PATH").unwrap_or_default();
   let folders = own.into_iter().chain(std::env::split_paths(&inherited));

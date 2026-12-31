@@ -24,6 +24,9 @@ use shell::Shell;
 const APP_ID: &str = "dev.nir.app";
 const WINDOW_WIDTH: f32 = 980.0;
 const WINDOW_HEIGHT: f32 = 680.0;
+/// The smallest the window gets: the warnings of a dialog have to fit in it.
+const WINDOW_MIN_WIDTH: f32 = 720.0;
+const WINDOW_MIN_HEIGHT: f32 = 480.0;
 
 actions!(nir, [Quit]);
 
@@ -56,6 +59,7 @@ fn main() {
 
     let bounds = Bounds::centered(None, size(px(WINDOW_WIDTH), px(WINDOW_HEIGHT)), cx);
     let options = WindowOptions {
+      window_min_size: Some(size(px(WINDOW_MIN_WIDTH), px(WINDOW_MIN_HEIGHT))),
       window_bounds: Some(WindowBounds::Windowed(bounds)),
       titlebar: Some(TitlebarOptions {
         title: Some("nir".into()),
