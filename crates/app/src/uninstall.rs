@@ -4,8 +4,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use gpui::{
-  Context, Div, Entity, IntoElement, Render, SharedString, Stateful, Task, Window, div, prelude::*,
-  px,
+  Context, Div, Entity, FocusHandle, IntoElement, Render, SharedString, Stateful, Task, Window,
+  div, prelude::*, px,
 };
 use mole::command::{Cancel, Mole};
 use mole::uninstall::{self, App, Plan, Target};
@@ -79,6 +79,8 @@ struct Removal {
   items: Vec<Item>,
   /// Whether the apps are being read again, once all else ended.
   refreshing: bool,
+  /// Stop, for the keyboard.
+  stop: FocusHandle,
   _task: Task<()>,
 }
 
@@ -303,7 +305,7 @@ impl Uninstall {
   }
 
   /// Removes the apps picked one after another, as their plans on screen say.
-  fn remove(&mut self, cx: &mut Context<Self>) {
+  fn remove(&mut self, window: &mut Window, cx: &mut Context<Self>) {
     if !self.asking || self.removal.is_some() {
       return;
     }
@@ -345,10 +347,13 @@ impl Uninstall {
       plan,
       stage: Stage::Waiting,
     });
+    let stop = cx.focus_handle();
+    stop.focus(window, cx);
     self.removal = Some(Removal {
       cancel,
       items: items.collect(),
       refreshing: false,
+      stop,
       _task: task,
     });
     cx.notify();
@@ -518,7 +523,7 @@ impl Uninstall {
         this.asking = false;
         cx.notify();
       }),
-      cx.listener(|this, _, _, cx| this.remove(cx)),
+      cx.listener(|this, _, window, cx| this.remove(window, cx)),
     )
     .content(Self::summary(summary, colors))
     .danger();
@@ -572,9 +577,16 @@ impl Uninstall {
     };
     let content = vec![summary, note(status, colors).into_any_element()];
     let stop = Button::new("stop", "Stop", ButtonVariant::Secondary)
+      .track_focus(&removal.stop)
       .disabled(stopping || removal.refreshing)
       .on_click(cx.listener(|this, _, _, cx| this.stop(cx)));
-    let card = dialog_card(title, content, vec![stop.into_any_element()], colors);
+    let card = dialog_card(
+      title,
+      content,
+      Vec::new(),
+      vec![stop.into_any_element()],
+      colors,
+    );
     over_window(dialog_layer("removal", card, window))
   }
 

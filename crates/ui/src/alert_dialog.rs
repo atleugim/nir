@@ -40,11 +40,12 @@ pub fn over_window(layer: Stateful<Div>) -> impl IntoElement {
   deferred(anchored().position(point(px(0.0), px(0.0))).child(layer)).with_priority(PRIORITY)
 }
 
-/// The card of a dialog: its title, what the caller adds, and its buttons at the end. In a window too
-/// short for it, what the caller adds scrolls and the buttons stay in view.
+/// The card of a dialog: its title, what the caller adds, and its warnings and buttons at the end. In
+/// a window too short for it, what the caller adds scrolls and the rest stays in view.
 pub fn dialog_card(
   title: impl Into<SharedString>,
   content: Vec<AnyElement>,
+  warnings: Vec<SharedString>,
   buttons: Vec<AnyElement>,
   colors: Colors,
 ) -> Div {
@@ -83,6 +84,11 @@ pub fn dialog_card(
             .into_iter()
             .map(|part| div().flex_none().child(part)),
         ),
+    )
+    .children(
+      warnings
+        .into_iter()
+        .map(|text| warning(text, colors).flex_none()),
     )
     .child(
       div()
@@ -197,8 +203,6 @@ impl RenderOnce for AlertDialog {
         .into_any_element(),
     ];
     content.extend(self.content);
-    let warnings = self.warnings.into_iter();
-    content.extend(warnings.map(|text| warning(text, colors).into_any_element()));
     let buttons = vec![
       Button::new("cancel", "Cancel", ButtonVariant::Secondary)
         .track_focus(&cancel)
@@ -209,7 +213,7 @@ impl RenderOnce for AlertDialog {
         .on_click(move |event, window, cx| on_confirm(event, window, cx))
         .into_any_element(),
     ];
-    let card = dialog_card(self.title, content, buttons, colors);
+    let card = dialog_card(self.title, content, self.warnings, buttons, colors);
     over_window(dialog_layer(self.id, card, window).on_key_down(on_key))
   }
 }
