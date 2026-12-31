@@ -9,6 +9,7 @@ publish = false
 async-channel.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
+image.workspace = true
 mole.workspace = true
 system.workspace = true
 theme.workspace = true

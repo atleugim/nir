@@ -3,6 +3,7 @@
 // Release builds on Windows open no console window next to the app.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod app_icons;
 mod assets;
 mod clean;
 mod job;

@@ -2,6 +2,7 @@
 
 #[cfg(target_os = "macos")]
 pub mod administrator;
+pub mod icon;
 pub mod trash;
 
 /// Only macOS needs it so far.

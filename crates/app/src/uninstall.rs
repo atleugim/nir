@@ -1,11 +1,12 @@
 //! Uninstalling: the installed apps, and what goes with the ones picked.
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use gpui::{
   Context, Div, Entity, FocusHandle, IntoElement, Render, SharedString, Stateful, Task, Window,
-  div, prelude::*, px,
+  div, prelude::*, px, uniform_list,
 };
 use mole::command::{Cancel, Mole};
 use mole::uninstall::{self, App, Plan, Target};
@@ -15,15 +16,19 @@ use ui::button::{Button, ButtonVariant};
 use ui::card::banner;
 use ui::checkbox::{Mark, checkbox};
 use ui::colors::Colors;
+use ui::icons::installed_app_icon;
 use ui::row::{RowSize, list_row};
 use ui::text::{group_label, heading, note, warning};
 use ui::text_field::{TextField, TextFieldColors, field_frame};
 use ui::tokens::{CONTROL_HEIGHT, ControlSize, RADIUS_SM};
 
+use crate::app_icons::{AppIcons, HasIcons};
 use crate::job;
 use crate::page::{self, Load, message, page, scroll, short_path};
 
 const LIST_WIDTH: f32 = 280.0;
+const ROW_ICON: f32 = 24.0;
+const SECTION_ICON: f32 = 32.0;
 /// The tallest the list of apps in the dialog gets before it scrolls.
 const SUMMARY_HEIGHT: f32 = 260.0;
 /// How what can't be used now is drawn.
@@ -108,6 +113,13 @@ pub(crate) struct Uninstall {
   problems: Vec<SharedString>,
   /// The scan for apps going on. A list from an earlier one stays on screen meanwhile.
   scan: Option<Task<()>>,
+  icons: AppIcons,
+}
+
+impl HasIcons for Uninstall {
+  fn icons(&mut self) -> &mut AppIcons {
+    &mut self.icons
+  }
 }
 
 /// Reads the installed apps, in the order they are shown.
@@ -143,6 +155,7 @@ impl Uninstall {
       reviews: Vec::new(),
       problems: Vec::new(),
       scan: None,
+      icons: AppIcons::default(),
     };
     this.scan(cx);
     this
@@ -178,7 +191,10 @@ impl Uninstall {
       Err(error) if self.apps.ready().is_some() => {
         self.scan_problem = Some(format!("Unable to refresh the list of apps. {error}").into());
       }
-      apps => self.apps = Load::from_result(apps),
+      apps => {
+        self.apps = Load::from_result(apps);
+        self.icons.refresh();
+      }
     }
     let apps = self.apps.ready().map(Vec::as_slice).unwrap_or_default();
     self.picks.retain(|pick| {
@@ -188,6 +204,14 @@ impl Uninstall {
       }
       there
     });
+    if self.apps.ready().is_some() {
+      let there = |path: &Path| apps.iter().any(|app| app.path == path);
+      for icon in self.icons.forget(there) {
+        cx.drop_image(icon, None);
+      }
+    }
+    // The list asks for the rest, but it says nothing while a search leaves it empty.
+    self.show_icons(&[], cx);
     self.look_again(cx);
   }
 
@@ -467,6 +491,7 @@ impl Uninstall {
   /// The dialog's list of apps, with what goes with each or how far it is.
   fn summary<'a>(
     apps: impl Iterator<Item = (&'a App, &'a Plan, Option<&'a Stage>)>,
+    icons: &AppIcons,
     colors: Colors,
   ) -> impl IntoElement {
     div()
@@ -491,8 +516,9 @@ impl Uninstall {
           Some(Stage::Failed(problem)) => problem.clone(),
           _ => describe(plan),
         };
-        div()
-          .flex_none()
+        let text = div()
+          .flex_1()
+          .min_w_0()
           .flex()
           .flex_col()
           .child(
@@ -503,12 +529,27 @@ impl Uninstall {
               .child(div().min_w_0().truncate().child(app.name.clone()))
               .child(state.flex_none()),
           )
-          .child(note(about, colors))
+          .child(note(about, colors));
+        div()
+          .flex_none()
+          .flex()
+          .gap_2()
+          .child(installed_app_icon(
+            icons.get(&app.path),
+            SECTION_ICON,
+            colors,
+          ))
+          .child(text)
       }))
   }
 
   /// The question before removing the apps picked.
-  fn question(apps: &[(App, Plan)], colors: Colors, cx: &mut Context<Self>) -> AlertDialog {
+  fn question(
+    apps: &[(App, Plan)],
+    icons: &AppIcons,
+    colors: Colors,
+    cx: &mut Context<Self>,
+  ) -> AlertDialog {
     let title = match apps {
       [(app, _)] => format!("Uninstall {}?", app.name),
       _ => format!("Uninstall {} apps?", apps.len()),
@@ -525,7 +566,7 @@ impl Uninstall {
       }),
       cx.listener(|this, _, window, cx| this.remove(window, cx)),
     )
-    .content(Self::summary(summary, colors))
+    .content(Self::summary(summary, icons, colors))
     .danger();
     if apps.iter().any(|(_, plan)| plan.homebrew) {
       dialog = dialog.warning(
@@ -542,6 +583,7 @@ impl Uninstall {
   /// The dialog while a removal runs. Nothing closes it but the end of the removal.
   fn progress(
     removal: &Removal,
+    icons: &AppIcons,
     colors: Colors,
     window: &Window,
     cx: &mut Context<Self>,
@@ -553,7 +595,7 @@ impl Uninstall {
     let stopping = removal.cancel.is_cancelled();
     let items = removal.items.iter();
     let items = items.map(|item| (&item.app, &item.plan, Some(&item.stage)));
-    let summary = Self::summary(items, colors).into_any_element();
+    let summary = Self::summary(items, icons, colors).into_any_element();
     let ended = |item: &&Item| {
       matches!(
         item.stage,
@@ -588,6 +630,30 @@ impl Uninstall {
       colors,
     );
     over_window(dialog_layer("removal", card, window))
+  }
+
+  /// Reads the icons of `apps`, which are in view, and of the ones picked.
+  fn show_icons(&mut self, apps: &[App], cx: &mut Context<Self>) {
+    let picked = self.picks.iter().map(|pick| &pick.app);
+    let paths = apps.iter().chain(picked).map(|app| app.path.clone());
+    self.icons.show(paths, cx);
+  }
+
+  fn row(&self, app: App, colors: Colors, cx: &mut Context<Self>) -> Div {
+    let picked = self.picks.iter().any(|pick| pick.app.path == app.path);
+    let id = SharedString::from(app.path.display().to_string());
+    let row = list_row(id, RowSize::Regular, picked, colors)
+      .child(checkbox(picked, colors))
+      .child(installed_app_icon(
+        self.icons.get(&app.path),
+        ROW_ICON,
+        colors,
+      ))
+      .child(div().flex_1().min_w_0().truncate().child(app.name.clone()))
+      .child(note(app.size.clone(), colors).flex_none())
+      .on_click(cx.listener(move |this, _, _, cx| this.pick(app.clone(), cx)));
+    // The list has no room between its rows.
+    div().w_full().pb_0p5().child(row)
   }
 
   /// The apps picked, with what goes with each.
@@ -659,12 +725,18 @@ impl Uninstall {
 
   /// One app picked, with what goes with it.
   fn section(&self, ix: usize, pick: &Pick, colors: Colors, cx: &mut Context<Self>) -> Div {
-    let section = div()
-      .flex_none()
-      .flex()
-      .flex_col()
-      .gap_4()
-      .child(heading(pick.app.name.clone()).truncate());
+    let section = div().flex_none().flex().flex_col().gap_4().child(
+      div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .child(installed_app_icon(
+          self.icons.get(&pick.app.path),
+          SECTION_ICON,
+          colors,
+        ))
+        .child(heading(pick.app.name.clone()).min_w_0().truncate()),
+    );
     match &pick.plan {
       Load::Idle | Load::Loading => section.child(note("Analyzing associated files…", colors)),
       Load::Failed(problem) => section.child(banner(problem.clone(), colors)),
@@ -906,20 +978,23 @@ impl Render for Uninstall {
       Load::Ready(apps) => {
         let query = self.search.read(cx).text().trim().to_lowercase();
         let focused = self.search.read(cx).is_focused(window);
-        let rows = apps
+        let shown: Vec<App> = apps
           .iter()
-          .enumerate()
-          .filter(|(_, app)| app.name.to_lowercase().contains(&query))
-          .map(|(ix, app)| {
-            let picked = self.picks.iter().any(|pick| pick.app.path == app.path);
-            let app = app.clone();
-            list_row(("app", ix), RowSize::Regular, picked, colors)
-              .flex_none()
-              .child(checkbox(picked, colors))
-              .child(div().flex_1().min_w_0().truncate().child(app.name.clone()))
-              .child(note(app.size.clone(), colors).flex_none())
-              .on_click(cx.listener(move |this, _, _, cx| this.pick(app.clone(), cx)))
-          });
+          .filter(|app| app.name.to_lowercase().contains(&query))
+          .cloned()
+          .collect();
+        let rows = uniform_list(
+          "apps",
+          shown.len(),
+          cx.processor(move |this, range: Range<usize>, _, cx| {
+            let apps = &shown[range];
+            this.show_icons(apps, cx);
+            apps
+              .iter()
+              .map(|app| this.row(app.clone(), colors, cx))
+              .collect()
+          }),
+        );
         let panes = div()
           .flex_1()
           .min_h_0()
@@ -938,7 +1013,7 @@ impl Render for Uninstall {
                   .flex_none()
                   .child(self.search.clone()),
               )
-              .child(scroll("apps").gap_0p5().children(rows)),
+              .child(rows.flex_1().min_h_0()),
           )
           .child(self.details(colors, cx));
         let problem = self.scan_problem.clone();
@@ -954,10 +1029,10 @@ impl Render for Uninstall {
       }
     };
     let dialog = if let Some(removal) = &self.removal {
-      Some(Self::progress(removal, colors, window, cx).into_any_element())
+      Some(Self::progress(removal, &self.icons, colors, window, cx).into_any_element())
     } else if self.asking {
       let apps = self.ready();
-      apps.map(|apps| Self::question(&apps, colors, cx).into_any_element())
+      apps.map(|apps| Self::question(&apps, &self.icons, colors, cx).into_any_element())
     } else {
       None
     };
