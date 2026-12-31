@@ -1,8 +1,10 @@
 //! Solar Linear icons for Visr's controls, bundled as SVGs so drawing never needs disk I/O.
 
+use std::sync::Arc;
+
 use gpui::{
-  AnyElement, Axis, Div, Hsla, IntoElement, SharedString, Svg, Transformation, div, img,
-  prelude::*, px, size, svg,
+  AnyElement, Axis, Div, Hsla, IntoElement, RenderImage, SharedString, Svg, Transformation, div,
+  img, prelude::*, px, size, svg,
 };
 
 use crate::colors::Colors;
@@ -120,6 +122,22 @@ pub fn app_icon(path: &'static str, size: f32, colors: Colors) -> Div {
         .border_1()
         .border_color(colors.border_input),
     )
+}
+
+/// The icon of an app on this machine in a square of `size`. Without one, a plain tile keeps its
+/// place.
+pub fn installed_app_icon(image: Option<Arc<RenderImage>>, size: f32, colors: Colors) -> Div {
+  let icon = div().relative().flex_none().size(px(size));
+  match image {
+    Some(image) => icon.child(img(image).size_full()),
+    None => icon.child(
+      div()
+        .absolute()
+        .inset(px(size * APP_ICON_MARGIN))
+        .rounded(px(size * APP_ICON_RADIUS))
+        .bg(colors.surface_active),
+    ),
+  }
 }
 
 /// Shows the two panes a split will make.
