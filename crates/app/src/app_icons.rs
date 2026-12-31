@@ -1,6 +1,6 @@
 //! The icons of apps, read in the background as they come into view, and kept while nir runs.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -15,19 +15,26 @@ pub(crate) trait HasIcons: Sized + 'static {
   fn icons(&mut self) -> &mut AppIcons;
 }
 
+struct Known {
+  /// `None` for an app that has none.
+  icon: Option<Arc<RenderImage>>,
+  /// The [`AppIcons::round`] it was read in. One from an earlier round may have changed.
+  round: usize,
+}
+
 #[derive(Default)]
 pub(crate) struct AppIcons {
-  /// The ones read, by the app's path. `None` for an app that has none.
-  known: HashMap<PathBuf, Option<Arc<RenderImage>>>,
-  /// The ones known that may have changed. They are shown until they are read again.
-  stale: HashSet<PathBuf>,
+  /// By the app's path.
+  known: HashMap<PathBuf, Known>,
+  /// Goes up with each refresh.
+  round: usize,
   wanted: Vec<PathBuf>,
   reading: Option<Task<()>>,
 }
 
 impl AppIcons {
   pub(crate) fn get(&self, path: &Path) -> Option<Arc<RenderImage>> {
-    self.known.get(path).cloned().flatten()
+    self.known.get(path)?.icon.clone()
   }
 
   /// Reads the icons of the apps in view that are not known yet. What was wanted before and is no
@@ -45,7 +52,7 @@ impl AppIcons {
     self.reading = Some(cx.spawn(async move |this, cx| {
       loop {
         // Fails when the window is gone.
-        let Ok(Some(batch)) = this.update(cx, |this, _| this.icons().next()) else {
+        let Ok(Some((round, batch))) = this.update(cx, |this, _| this.icons().next()) else {
           return;
         };
         let read = cx.background_executor().spawn(async move {
@@ -57,7 +64,7 @@ impl AppIcons {
         });
         let read = read.await;
         let _ = this.update(cx, |this, cx| {
-          for replaced in this.icons().take(read) {
+          for replaced in this.icons().take(round, read) {
             cx.drop_image(replaced, None);
           }
           cx.notify();
@@ -66,51 +73,56 @@ impl AppIcons {
     }));
   }
 
-  fn next(&mut self) -> Option<Vec<PathBuf>> {
+  fn next(&mut self) -> Option<(usize, Vec<PathBuf>)> {
     self.skip_known();
     if self.wanted.is_empty() {
       self.reading = None;
       return None;
     }
     let count = self.wanted.len().min(BATCH);
-    Some(self.wanted.drain(..count).collect())
+    Some((self.round, self.wanted.drain(..count).collect()))
   }
 
   fn skip_known(&mut self) {
-    let (known, stale) = (&self.known, &self.stale);
+    let is_new = |known: &Known| known.round == self.round;
     self
       .wanted
-      .retain(|path| !known.contains_key(path) || stale.contains(path));
+      .retain(|path| !self.known.get(path).is_some_and(is_new));
   }
 
-  /// Takes the icons just read, and gives back the ones they replace.
-  fn take(&mut self, read: Vec<(PathBuf, Option<Arc<RenderImage>>)>) -> Vec<Arc<RenderImage>> {
+  /// Takes the icons read in `round`, and gives back the ones they replace.
+  fn take(
+    &mut self,
+    round: usize,
+    read: Vec<(PathBuf, Option<Arc<RenderImage>>)>,
+  ) -> Vec<Arc<RenderImage>> {
+    let pixels = |icon: &Option<Arc<RenderImage>>| {
+      let icon = icon.as_ref()?;
+      icon.as_bytes(0).map(<[u8]>::to_vec)
+    };
     let mut replaced = Vec::new();
     for (path, icon) in read {
-      self.stale.remove(&path);
-      let pixels = |icon: &Option<Arc<RenderImage>>| {
-        let icon = icon.as_ref()?;
-        icon.as_bytes(0).map(<[u8]>::to_vec)
-      };
-      if let Some(known) = self.known.get(&path)
-        && pixels(known) == pixels(&icon)
-      {
-        continue;
+      match self.known.get_mut(&path) {
+        Some(known) if pixels(&known.icon) == pixels(&icon) => known.round = round,
+        _ => {
+          let known = self.known.insert(path, Known { icon, round });
+          replaced.extend(known.and_then(|known| known.icon));
+        }
       }
-      replaced.extend(self.known.insert(path, icon).flatten());
     }
     replaced
   }
 
-  /// Has all icons read again when they are next in view.
+  /// Has all icons read again when they are next in view, also the ones being read now. The ones
+  /// known are shown until then.
   pub(crate) fn refresh(&mut self) {
-    self.stale = self.known.keys().cloned().collect();
+    self.round += 1;
   }
 
   /// Forgets the icons of apps that `stays` says are gone, and gives them back.
   pub(crate) fn forget(&mut self, stays: impl Fn(&Path) -> bool) -> Vec<Arc<RenderImage>> {
     let gone = self.known.extract_if(|path, _| !stays(path));
-    gone.filter_map(|(_, icon)| icon).collect()
+    gone.filter_map(|(_, known)| known.icon).collect()
   }
 }
 
@@ -140,25 +152,25 @@ mod tests {
     let mut icons = AppIcons::default();
     assert!(
       icons
-        .take(vec![(path("a"), icon(1)), (path("none"), None)])
+        .take(0, vec![(path("a"), icon(1)), (path("none"), None)])
         .is_empty()
     );
     icons.wanted = vec![path("a"), path("b"), path("none")];
-    assert_eq!(icons.next(), Some(vec![path("b")]));
+    assert_eq!(icons.next(), Some((0, vec![path("b")])));
     assert_eq!(icons.next(), None);
   }
 
   #[test]
   fn a_refresh_reads_again_and_keeps_what_did_not_change() {
     let mut icons = AppIcons::default();
-    icons.take(vec![(path("same"), icon(1)), (path("new"), icon(1))]);
+    icons.take(0, vec![(path("same"), icon(1)), (path("new"), icon(1))]);
     let (same, old) = (icons.get(&path("same")), icons.get(&path("new")));
     icons.refresh();
     assert_eq!(icons.get(&path("new")), old);
     icons.wanted = vec![path("same"), path("new")];
-    let batch = icons.next().expect("both are read again");
+    let (round, batch) = icons.next().expect("both are read again");
     assert_eq!(batch.len(), 2);
-    let replaced = icons.take(vec![(path("same"), icon(1)), (path("new"), icon(2))]);
+    let replaced = icons.take(round, vec![(path("same"), icon(1)), (path("new"), icon(2))]);
     assert_eq!(replaced, Vec::from_iter(old));
     assert_eq!(icons.get(&path("same")), same);
     icons.wanted = batch;
@@ -166,9 +178,26 @@ mod tests {
   }
 
   #[test]
+  fn what_was_being_read_during_a_refresh_is_read_again() {
+    let mut icons = AppIcons::default();
+    icons.take(0, vec![(path("known"), icon(1))]);
+    icons.refresh();
+    let both = vec![path("known"), path("new")];
+    icons.wanted = both.clone();
+    let (round, _) = icons.next().expect("both are read");
+    icons.refresh();
+    icons.take(
+      round,
+      vec![(path("known"), icon(1)), (path("new"), icon(1))],
+    );
+    icons.wanted = both.clone();
+    assert_eq!(icons.next(), Some((round + 1, both)));
+  }
+
+  #[test]
   fn an_app_that_is_gone_is_forgotten() {
     let mut icons = AppIcons::default();
-    icons.take(vec![(path("stays"), icon(1)), (path("goes"), icon(2))]);
+    icons.take(0, vec![(path("stays"), icon(1)), (path("goes"), icon(2))]);
     let goes = icons.get(&path("goes"));
     assert_eq!(
       icons.forget(|path| path != Path::new("goes")),

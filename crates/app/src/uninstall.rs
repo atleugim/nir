@@ -204,12 +204,14 @@ impl Uninstall {
       }
       there
     });
-    if !apps.is_empty() {
+    if self.apps.ready().is_some() {
       let there = |path: &Path| apps.iter().any(|app| app.path == path);
       for icon in self.icons.forget(there) {
         cx.drop_image(icon, None);
       }
     }
+    // The list asks for the rest, but it says nothing while a search leaves it empty.
+    self.show_icons(&[], cx);
     self.look_again(cx);
   }
 
